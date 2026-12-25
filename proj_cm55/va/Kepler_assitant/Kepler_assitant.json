@@ -1,0 +1,515 @@
+{
+    "projectName": "kepler_assitant",
+    "settings": {
+        "arm_core_id": "U55",
+        "ww_false_fraction": 0.0005,
+        "cmd_reject_fraction": 0.97,
+        "sod_ww_noactivity_timeout_ms": 1000,
+        "ww_cmd_maxwwgap_ms": 1500,
+        "cmd_timeout_adjust_level": 0,
+        "dict": "English-US"
+    },
+    "wakewords": [
+        {
+            "interjections": [
+                "Hey"
+            ],
+            "word": "Kepler",
+            "phoneme": []
+        }
+    ],
+    "intents": [
+        {
+            "name": "SystemStatus",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "SystemStatus",
+                            "Status report",
+                            "How are you"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "target_screen",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "show",
+                            "open"
+                        ]
+                    }
+                },
+                {
+                    "required": true,
+                    "value": {
+                        "type": "variable",
+                        "name": "target"
+                    }
+                }
+            ]
+        },
+        {
+            "name": "LastEvent",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "Last alert",
+                            "What did you detect",
+                            "what happened"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "ThreatReport",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "any threats",
+                            "scan for dangers",
+                            "what is around me"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "EventHistory",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "show history",
+                            "open even log",
+                            "recent incidents"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "Environment",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "environmental report",
+                            "weather",
+                            "check temperature and humidity"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "SensorHealth",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "check sensors",
+                            "sensor status",
+                            "any system faults"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "FindHome",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "take me home",
+                            "point home"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "ShowMap",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "show map",
+                            "show my route",
+                            "display route"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "DistanceTravelled",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "how far i have travelled",
+                            "distance travelled"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "Heading",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "which direction i am facing"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "StealthMode",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "go dark",
+                            "enable stealth mode"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "GuardianMode",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "watch my back",
+                            "enable guardian mode"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "PowerSave",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "conserve power",
+                            "enable power saving",
+                            "low power mode"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "NormalMode",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "activate normal mode",
+                            "restore systems"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "lights_on_or_off",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "lights"
+                        ]
+                    }
+                },
+                {
+                    "required": true,
+                    "value": {
+                        "type": "variable",
+                        "name": "onoroff"
+                    }
+                }
+            ]
+        },
+        {
+            "name": "volume_percent",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "volume"
+                        ]
+                    }
+                },
+                {
+                    "required": true,
+                    "value": {
+                        "type": "variable",
+                        "name": "percent_of_volume"
+                    }
+                }
+            ]
+        },
+        {
+            "name": "DisplayOff",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "screen off",
+                            "turn off display"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "DisplayOn",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "wake up",
+                            "screen on"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "MainScreen",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "main screen",
+                            "main menu",
+                            "return to dashboard"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "Acknowledge",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "acknowledge alert",
+                            "understood",
+                            "dismiss warning"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "Identity",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "who are you",
+                            "introduce yourself"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "Capabilities",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "what can you do"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "MissionReport",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "mission report",
+                            "give me a summary",
+                            "full mission report"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "Repeat",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "repeat",
+                            "say that again",
+                            "repeat last message"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "FindBeacon",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "find beacon",
+                            "locate base station",
+                            "search for shelter"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "SetHome",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "set home",
+                            "mark home"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "ActiveScan",
+            "nodes": [
+                {
+                    "required": true,
+                    "value": {
+                        "type": "text",
+                        "phrases": [
+                            "scan  the area",
+                            "begin active scan"
+                        ]
+                    }
+                }
+            ]
+        }
+    ],
+    "variables": [
+        {
+            "name": "target",
+            "type": "text",
+            "phrases": [
+                "radar",
+                "audio",
+                "IMU",
+                "wifi",
+                "environment",
+                "bluetooth",
+                "magnetometer",
+                "acclerometer",
+                "gyroscope"
+            ],
+            "ranges": null,
+            "units": null
+        },
+        {
+            "name": "onoroff",
+            "type": "text",
+            "phrases": [
+                "on",
+                "off"
+            ],
+            "ranges": null,
+            "units": null
+        },
+        {
+            "name": "percent_of_volume",
+            "type": "integer",
+            "phrases": null,
+            "ranges": [
+                "0to100by10"
+            ],
+            "units": [
+                [
+                    "percent"
+                ]
+            ]
+        }
+    ]
+}

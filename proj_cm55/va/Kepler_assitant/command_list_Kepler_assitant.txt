@@ -1,0 +1,82 @@
+SystemStatus
+Status report
+How are you
+show radar
+show audio
+show IMU
+show wifi
+show environment
+show bluetooth
+show magnetometer
+show acclerometer
+show gyroscope
+open radar
+open audio
+open IMU
+open wifi
+open environment
+open bluetooth
+open magnetometer
+open acclerometer
+open gyroscope
+Last alert
+What did you detect
+what happened
+any threats
+scan for dangers
+what is around me
+show history
+open even log
+recent incidents
+environmental report
+weather
+check temperature and humidity
+check sensors
+sensor status
+any system faults
+take me home
+point home
+show map
+show my route
+display route
+how far i have travelled
+distance travelled
+which direction i am facing
+go dark
+enable stealth mode
+watch my back
+enable guardian mode
+conserve power
+enable power saving
+low power mode
+activate normal mode
+restore systems
+lights on
+lights off
+volume <numbers0to100by10> {percent}
+screen off
+turn off display
+wake up
+screen on
+main screen
+main menu
+return to dashboard
+acknowledge alert
+understood
+dismiss warning
+who are you
+introduce yourself
+what can you do
+mission report
+give me a summary
+full mission report
+repeat <end-silence>
+say that again
+repeat last message
+find beacon
+locate base station
+search for shelter
+set home
+mark home
+scan  the area
+begin active scan
