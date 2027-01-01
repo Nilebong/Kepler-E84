@@ -145,6 +145,7 @@ int IMAI_enqueue(const float *restrict data_in);
 void IMAI_finalize(void);
 int IMAI_soft_reset(void);
 int IMAI_init(void);
+void kepler_acoustic_get_last_log_mel(float out[20]);
 
 // Symbol IMAI_PROFILING must be defined to enable profiling of models
 // Symbol IMAI_PROFILING_LOG will enable printing the raw outputs of neural networks

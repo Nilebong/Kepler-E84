@@ -10,6 +10,26 @@ typedef struct {
     float servo_deg;
 } home_result_t;
 
+/* Physical linkage defaults. Positive relative angle = clockwise. */
+#define KEPLER_CENTRE_DEG 90
+#define KEPLER_TRAVEL_DEG 60
+#define KEPLER_REVERSE_POINTER 0
+static inline home_result_t kepler_pointer(float dist, float bearing, float yaw, bool valid)
+{
+    home_result_t r = {HOME_INVALID, 0, KEPLER_CENTRE_DEG};
+    if (!valid || !isfinite(dist) || dist < 0 || !isfinite(bearing) ||
+        bearing < 0 || bearing >= 360 || !isfinite(yaw) || yaw < 0 || yaw >= 360) return r;
+    if (dist <= 0.30f) { r.state = HOME_NEAR; return r; }
+    float a = bearing - yaw;
+    if (a < -180) a += 360;
+    if (a >= 180) a -= 360;
+    r.relative_deg = a;
+    r.state = fabsf(a) > KEPLER_TRAVEL_DEG ? HOME_TURN : HOME_POINT;
+    if (r.state == HOME_POINT && fabsf(a) >= 3.0f)
+        r.servo_deg += KEPLER_REVERSE_POINTER ? -a : a;
+    return r;
+}
+
 /* Caller supplies a coherent CM55 path snapshot. X east, Y north in cm,
  * yaw clockwise from north. valid requires fresh calibrated heading and
  * a path reset at home. No pulses should be sent unless state is HOME_POINT.

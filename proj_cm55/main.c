@@ -1,5 +1,5 @@
 /*******************************************************************************
- * KEPLER-E84 — Cortex-M55 Co-Processor: eSpeak NG TTS + 3D Plasma Orb Renderer
+ * KEPLER-E84 â€” Cortex-M55 Co-Processor: eSpeak NG TTS + 3D Plasma Orb Renderer
  * Uses 16 MB External HyperRAM (S70KS1283 @ 0x64100000) for eSpeak arena
  * and cache-line-isolated m33_m55_shared (0x262FC000) IPC.
  *******************************************************************************/
@@ -8,12 +8,26 @@
 #include "cybsp.h"
 #include "aegis_tts_ipc.h"
 #include "orb_render.h"
+#include "kepler_sensor_fusion.h"
+#include "kepler_audio_gate.h"
+#include "kepler_ext_log.h"
 #include "voice_assistant.h"
+#include "kepler_voice_stream.h"
 #include "acoustic_ml/model.h"
 #include "app_Kepler_assitant.h"
 #include <espeak-ng/speak_lib.h>
 #include <math.h>
+#include <stddef.h>
 #include <string.h>
+
+#define IPC_SENS_CLEAN_BYTES ((uint32_t)(offsetof(aegis_tts_ipc_t, va_num_var) - offsetof(aegis_tts_ipc_t, sens_rd_idx)))
+
+/* Clearer eSpeak profile: measured rate, neutral-low pitch, clean volume below 100
+ * to avoid compression/clipping, and 30 ms word gap for intelligibility. */
+#define KEPLER_TTS_RATE_WPM        148
+#define KEPLER_TTS_PITCH           48
+#define KEPLER_TTS_VOLUME          82
+#define KEPLER_TTS_WORD_GAP_10MS   3
 
 /* Required by audio-voice-core */
 uint8_t bf_coeffs[1];
@@ -67,6 +81,7 @@ static void cm55_render_orb(void)
         op.bands[b] = g_ipc->orb_bands[b];
     }
     op.frame_tick = (uint32_t)g_ipc->orb_anim;
+    op.warn_level = (g_ipc->orb_warn_level > 2U) ? 2U : g_ipc->orb_warn_level;
 
     orb_render_frame(&op, s_orb_heat, g_ipc->orb_fb);
     dcache_clean(g_ipc->orb_fb, sizeof(g_ipc->orb_fb));
@@ -99,7 +114,7 @@ static int cm55_espeak_cb(short *wav, int numsamples, espeak_EVENT *events)
         int32_t  frac = (int32_t)(pos_q16 & 0xFFFFU);
         int32_t  s0   = (idx == 0U) ? (int32_t)prev_s : (int32_t)wav[idx - 1U];
         int32_t  s1   = (int32_t)wav[idx];
-        int32_t  raw  = s0 + (((s1 - s0) * frac) >> 16);
+        int32_t  raw  = s0 + (int32_t)(((int64_t)(s1 - s0) * frac) >> 16);
         int32_t  out  = raw - dc_x1 + ((dc_y1 * 253) >> 8);
         dc_x1 = raw;
         dc_y1 = out;
@@ -115,6 +130,9 @@ static int cm55_espeak_cb(short *wav, int numsamples, espeak_EVENT *events)
             uint32_t pushed = 0U;
             while (pushed < out_n) {
                 dcache_inval(&g_ipc->rd_idx, 32U);
+                /* Check even while the PCM ring is full. A nonzero callback
+                 * return aborts synchronous eSpeak and releases the producer. */
+                if (g_ipc->cancel_seq == g_ipc->cmd_seq) return 1;
                 uint32_t rd = g_ipc->rd_idx;
                 uint32_t avail = AEGIS_PCM_RING_LEN - (wr - rd);
                 if (avail == 0U) {
@@ -157,31 +175,107 @@ static int cm55_espeak_cb(short *wav, int numsamples, espeak_EVENT *events)
 }
 
 /* =========================================================================
- * CM55 EXTERNAL SERIAL STORAGE LOGGER (S70KS1283 @ 0x64800000, 65% PRUNE)
+ * CM55 EXTERNAL SERIAL STORAGE LOGGER (60% Sensor + 40% 3 Isolated Typed Sets)
+ *   SET 1 WARN  (20%): warnings & anomalies
+ *   SET 2 VOICE (12%): wake word & voice commands
+ *   SET 3 SYS    (8%): boot, rollover & system status
  * ========================================================================= */
-#define LOG_BASE_ADDR  (0x64800000UL)
-#define LOG_MAX_RECS   (131072U) /* 131072 * 64B = 8 MB (0x64800000..0x64FFFFFF) */
+static uint32_t s_sens_head   = 0U, s_sens_count  = 0U, s_sens_seq  = 0U, s_sens_prunes  = 0U;
+static uint32_t s_warn_head   = 0U, s_warn_count  = 0U, s_warn_seq  = 0U, s_warn_prunes  = 0U;
+static uint32_t s_voice_head  = 0U, s_voice_count = 0U, s_voice_seq = 0U, s_voice_prunes = 0U;
+static uint32_t s_sys_head    = 0U, s_sys_count   = 0U, s_sys_seq   = 0U;
+static bool     s_log_ok      = false;
+static bool     s_sens_60_notified = false;
 
-typedef struct {
-    uint32_t seq;
-    float    ax, ay, az;
-    float    gx, gy, gz;
-    float    mag_x, mag_y, mag_z;
-    float    temp_c, press_hpa, radar_motion; /* Linear motion-qualified SNR ratio, not m/s. */
-    float    mic_l, mic_r;
-    uint8_t  anom_score, anom_flags, _rsv[2];
-} cm55_log_rec_t; /* 64 bytes */
+/* Single CM55 writer. Sample at each CPU load window and before events
+ * so a 32-bit DWT rollover cannot move the event clock backwards. */
+static uint32_t cm55_log_uptime_ms(void)
+{
+    static uint32_t previous, milliseconds;
+    static uint64_t remainder;
+    uint32_t now = DWT->CYCCNT;
+    uint32_t cycles_per_ms = SystemCoreClock / 1000U;
+    if (cycles_per_ms == 0U) return milliseconds;
+    remainder += (uint32_t)(now - previous);
+    previous = now;
+    milliseconds += (uint32_t)(remainder / cycles_per_ms);
+    remainder %= cycles_per_ms;
+    return milliseconds;
+}
 
-static volatile cm55_log_rec_t * const s_log_mem = (volatile cm55_log_rec_t *)LOG_BASE_ADDR;
-static uint32_t s_log_head  = 0U;
-static uint32_t s_log_tail  = 0U;
-static uint32_t s_log_count = 0U;
-static uint32_t s_log_seq   = 0U;
-static bool     s_log_ok    = false;
+static void cm55_log_sync_hdr(void)
+{
+    volatile klog_hdr_t *h = KLOG_HDR;
+    h->magic        = KLOG_MAGIC;
+    h->sens_head    = s_sens_head;  h->sens_count   = s_sens_count;
+    h->sens_seq     = s_sens_seq;   h->sens_prunes  = s_sens_prunes;
+    h->warn_head    = s_warn_head;  h->warn_count   = s_warn_count;
+    h->warn_seq     = s_warn_seq;   h->warn_prunes  = s_warn_prunes;
+    h->voice_head   = s_voice_head; h->voice_count  = s_voice_count;
+    h->voice_seq    = s_voice_seq;  h->voice_prunes = s_voice_prunes;
+    h->sys_head     = s_sys_head;   h->sys_count    = s_sys_count;
+    h->sys_seq      = s_sys_seq;
+    klog_dcache_clean((const void *)h, sizeof(klog_hdr_t));
+    uint32_t used = s_sens_count + s_warn_count + s_voice_count + s_sys_count;
+    uint32_t cap  = KLOG_SENS_MAX_RECS + KLOG_WARN_MAX_RECS + KLOG_VOICE_MAX_RECS + KLOG_SYS_MAX_RECS;
+    g_ipc->log_used_pct = (uint8_t)(((uint64_t)used * 100ULL) / (uint64_t)cap);
+}
+
+static void cm55_log_evt_to(volatile klog_evt_rec_t *ring, uint32_t cap,
+                            uint32_t *head, uint32_t *count, uint32_t *seq, uint32_t *prunes,
+                            uint8_t type, uint8_t flags, uint8_t score, uint16_t hits,
+                            int32_t val0, int32_t val1, const char *text)
+{
+    if (!s_log_ok) return;
+    if (*count == cap && prunes) (*prunes)++;
+    volatile klog_evt_rec_t *dst = &ring[*head];
+    klog_evt_rec_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.seq         = ++(*seq);
+    rec.uptime_ms   = cm55_log_uptime_ms();
+    rec.type        = type;
+    rec.flags       = flags;
+    rec.score       = score;
+    rec.ml_class    = g_ipc->ml_class;
+    rec.hits        = hits;
+    rec.ml_conf_pct = g_ipc->ml_conf_pct;
+    rec.val0        = val0;
+    rec.val1        = val1;
+    if (text) {
+        size_t n = strlen(text);
+        if (n >= sizeof(rec.text)) n = sizeof(rec.text) - 1U;
+        memcpy(rec.text, text, n);
+        rec.text[n] = '\0';
+    }
+    memcpy((void *)dst, &rec, sizeof(rec));
+    klog_dcache_clean((const void *)dst, sizeof(klog_evt_rec_t));
+    (*head)++;
+    if (*head >= cap) *head = 0U;
+    if (*count < cap) (*count)++;
+    cm55_log_sync_hdr();
+}
+
+static void cm55_log_warn(uint8_t type, uint8_t flags, uint8_t score, uint16_t hits,
+                          int32_t val0, int32_t val1, const char *text)
+{
+    if (type == KLOG_TYPE_VA_WW || type == KLOG_TYPE_VA_CMD) {
+        cm55_log_evt_to(KLOG_VOICE, KLOG_VOICE_MAX_RECS,
+                        &s_voice_head, &s_voice_count, &s_voice_seq, &s_voice_prunes,
+                        type, flags, score, hits, val0, val1, text);
+    } else if (type == KLOG_TYPE_BOOT || type == KLOG_TYPE_SYS) {
+        cm55_log_evt_to(KLOG_SYS, KLOG_SYS_MAX_RECS,
+                        &s_sys_head, &s_sys_count, &s_sys_seq, NULL,
+                        type, flags, score, hits, val0, val1, text);
+    } else {
+        cm55_log_evt_to(KLOG_WARN, KLOG_WARN_MAX_RECS,
+                        &s_warn_head, &s_warn_count, &s_warn_seq, &s_warn_prunes,
+                        type, flags, score, hits, val0, val1, text);
+    }
+}
 
 static void cm55_storage_init(void)
 {
-    volatile uint32_t *probe = (volatile uint32_t *)LOG_BASE_ADDR;
+    volatile uint32_t *probe = (volatile uint32_t *)KLOG_BASE_ADDR;
     uint32_t saved = *probe;
     *probe = 0xA55AE841UL;
     dcache_clean((const void *)probe, 32U);
@@ -189,159 +283,186 @@ static void cm55_storage_init(void)
     s_log_ok = (*probe == 0xA55AE841UL);
     *probe = saved;
     dcache_clean((const void *)probe, 32U);
+    s_sens_head = s_sens_count = s_sens_seq = s_sens_prunes = 0U;
+    s_warn_head = s_warn_count = s_warn_seq = s_warn_prunes = 0U;
+    s_voice_head = s_voice_count = s_voice_seq = s_voice_prunes = 0U;
+    s_sys_head = s_sys_count = s_sys_seq = 0U;
+    s_sens_60_notified = false;
     g_ipc->storage_ok   = s_log_ok ? 1U : 0U;
     g_ipc->log_used_pct = 0U;
     g_ipc->log_records  = 0U;
     g_ipc->log_prunes   = 0U;
+    if (s_log_ok) {
+        cm55_log_sync_hdr();
+        cm55_log_warn(KLOG_TYPE_BOOT, 0U, 0U, 1U, 0, 0, "BOOT 60/40 4-SET LOG");
+    }
 }
 
 static void cm55_log_sample(const aegis_sens_sample_t *s, uint8_t score, uint8_t flags)
 {
     if (!s_log_ok) return;
-    /* Delete oldest 25% of logging data only when log partition reaches 65% */
-    uint8_t pct = (uint8_t)(((uint64_t)s_log_count * 100ULL) / (uint64_t)LOG_MAX_RECS);
-    if (pct >= 65U) {
-        uint32_t drop = LOG_MAX_RECS / 4U;
-        if (drop > s_log_count) drop = s_log_count;
-        for (uint32_t i = 0U; i < drop; i++) {
-            uint32_t idx = (s_log_tail + i) & (LOG_MAX_RECS - 1U);
-            s_log_mem[idx].seq = 0U;
+    /* Cap sensor data at 60% of the log region; roll over ONLY oldest sensor records */
+    if (s_sens_count == KLOG_SENS_MAX_RECS) {
+        s_sens_prunes++;
+        g_ipc->log_prunes = s_sens_prunes;
+        if (!s_sens_60_notified) {
+            s_sens_60_notified = true;
+            cm55_log_warn(KLOG_TYPE_SYS, 0U, 60U, 1U, (int32_t)KLOG_SENS_MAX_RECS, 0, "SENS 60% FULL ROLLOVER");
         }
-        s_log_tail = (s_log_tail + drop) & (LOG_MAX_RECS - 1U);
-        s_log_count -= drop;
-        g_ipc->log_prunes++;
-        pct = (uint8_t)(((uint64_t)s_log_count * 100ULL) / (uint64_t)LOG_MAX_RECS);
     }
+    volatile klog_sens_rec_t *r = &KLOG_SENS[s_sens_head];
+    r->seq          = ++s_sens_seq;
+    r->ax           = s->ax; r->ay = s->ay; r->az = s->az;
+    r->gx           = s->gx; r->gy = s->gy; r->gz = s->gz;
+    r->mag_x        = s->mag_x; r->mag_y = s->mag_y; r->mag_z = s->mag_z;
+    r->temp_c       = s->temp_c; r->press_hpa = s->press_hpa; r->radar_motion = s->radar_motion;
+    r->mic_l        = s->mic_l; r->mic_r = s->mic_r;
+    r->anom_score   = score;
+    r->anom_flags   = flags;
+    r->ml_class     = g_ipc->ml_class;
+    r->ml_conf_pct  = g_ipc->ml_conf_pct;
+    klog_dcache_clean((const void *)r, sizeof(klog_sens_rec_t));
 
-    volatile cm55_log_rec_t *r = &s_log_mem[s_log_head];
-    r->seq = ++s_log_seq;
-    r->ax = s->ax; r->ay = s->ay; r->az = s->az;
-    r->gx = s->gx; r->gy = s->gy; r->gz = s->gz;
-    r->mag_x = s->mag_x; r->mag_y = s->mag_y; r->mag_z = s->mag_z;
-    r->temp_c = s->temp_c; r->press_hpa = s->press_hpa; r->radar_motion = s->radar_motion;
-    r->mic_l = s->mic_l; r->mic_r = s->mic_r;
-    r->anom_score = score;
-    r->anom_flags = flags;
-    dcache_clean((const void *)r, sizeof(cm55_log_rec_t));
-
-    s_log_head = (s_log_head + 1U) & (LOG_MAX_RECS - 1U);
-    if (s_log_count < LOG_MAX_RECS) s_log_count++;
-    g_ipc->log_records  = s_log_seq;
-    g_ipc->log_used_pct = pct;
+    s_sens_head++;
+    if (s_sens_head >= KLOG_SENS_MAX_RECS) s_sens_head = 0U;
+    if (s_sens_count < KLOG_SENS_MAX_RECS) s_sens_count++;
+    cm55_log_sync_hdr();
+    g_ipc->log_records = s_sens_count;
 }
 
 /* =========================================================================
- * CM55 2D VECTOR MAP PROCESSOR + CONTINUOUS ANOMALY DETECTOR
+ * CM55 6-DOF SENSOR FUSION + VECTOR MAP PROCESSOR + CONTINUOUS ANOMALY
  * ========================================================================= */
-static float s_pt_vx = 0.0f, s_pt_vy = 0.0f;
-static float s_pt_px = 0.0f, s_pt_py = 0.0f;
-static float s_pt_gbx = 0.0f, s_pt_gby = 0.0f;
-static float s_pt_yaw = 0.0f;
-static bool  s_pt_init = false;
+static kepler_fusion_t s_fusion;
 
-static void cm55_path_reset(const aegis_sens_sample_t *s)
+static void cm55_publish_home(void)
 {
-    s_pt_vx = 0.0f; s_pt_vy = 0.0f;
-    s_pt_px = 0.0f; s_pt_py = 0.0f;
-    s_pt_gbx = s->ax; s_pt_gby = s->ay;
-    s_pt_yaw = (s->mag_ok && isfinite(s->heading_deg)) ? fmodf(s->heading_deg, 360.0f) : 0.0f;
-    if (s_pt_yaw < 0.0f) s_pt_yaw += 360.0f;
-    s_pt_init = true;
+    g_ipc->home_yaw_deg     = s_fusion.yaw_deg;
+    g_ipc->home_dist_m      = s_fusion.home_dist_m;
+    g_ipc->home_bearing_deg = s_fusion.home_bearing_deg;
+    g_ipc->home_pose_valid  = s_fusion.home_pose_valid ? 1U : 0U;
+    __DSB();
+    g_ipc->home_seq++;
+    dcache_clean((const void *)&g_ipc->home_seq, 32U);
+}
+
+static void cm55_path_reset(const aegis_sens_sample_t *s, const aegis_step_sample_t *step)
+{
+    kepler_fusion_input_t fin = {
+        .ax = s->ax, .ay = s->ay, .az = s->az,
+        .gx = s->gx, .gy = s->gy, .gz = s->gz,
+        .mag_x = s->mag_x, .mag_y = s->mag_y, .mag_z = s->mag_z,
+        .dt_s = s->dt_s,
+        .imu_ok = (s->imu_ok != 0U),
+        .mag_ok = (s->mag_ok != 0U),
+        .reset_path = true,
+        .step_count = (step && step->valid) ? step->count : 0U,
+        .step_ok = (step && step->valid) != 0,
+        .step_stride_m = KEPLER_STEP_STRIDE_M
+    };
+    kepler_fusion_reset(&s_fusion, &fin);
+
     memset(g_ipc->path_x, 0, sizeof(g_ipc->path_x));
     memset(g_ipc->path_y, 0, sizeof(g_ipc->path_y));
-    g_ipc->path_count = 1U;
-    g_ipc->path_head = 0U;
-    g_ipc->path_dist_m = 0.0f;
-    g_ipc->path_yaw_deg = s_pt_yaw;
+    g_ipc->path_count   = 1U;
+    g_ipc->path_head    = 0U;
+    g_ipc->path_dist_m  = 0.0f;
+    g_ipc->path_yaw_deg = s_fusion.yaw_deg;
     g_ipc->path_seq++;
+    cm55_publish_home();
 }
 
-static void cm55_path_update(const aegis_sens_sample_t *s)
+static void cm55_path_update(const aegis_sens_sample_t *s, const aegis_step_sample_t *step)
 {
-    if (!s->imu_ok) return;
-    if (s->reset_path || !s_pt_init || g_ipc->path_count == 0U) {
-        cm55_path_reset(s);
+    if (!s->imu_ok) {
+        s_fusion.vx = s_fusion.vy = s_fusion.motion_s = s_fusion.zupt_time_s = 0.0f;
+        s_fusion.home_pose_valid = false;
+        s_fusion.step_init = false;
+        s_fusion.step_anchor_valid = false;
+        s_fusion.step_pending = 0U;
+        s_fusion.step_segment_active = false;
+        s_fusion.step_delta = 0U;
+        s_fusion.step_corrected = false;
+        s_fusion.path_stop = false;
+        kf_direction_reset(&s_fusion);
+        cm55_publish_home();
         return;
     }
-    if (!isfinite(s->dt_s) || s->dt_s <= 0.0f ||
-        !isfinite(s->gz) || !isfinite(s->ax) || !isfinite(s->ay) || !isfinite(s->az)) {
-        return;
-    }
-    float accel_g = sqrtf(s->ax * s->ax + s->ay * s->ay + s->az * s->az);
-    bool stationary = (fabsf(accel_g - 1.0f) < 0.045f && fabsf(s->gz) < 3.5f);
-
-    if (!stationary) {
-        s_pt_yaw = fmodf(s_pt_yaw + s->gz * s->dt_s, 360.0f);
-        if (s_pt_yaw < 0.0f) s_pt_yaw += 360.0f;
-    }
-    if (s->mag_ok && isfinite(s->heading_deg)) {
-        float mh = fmodf(s->heading_deg, 360.0f);
-        if (mh < 0.0f) mh += 360.0f;
-        float diff = mh - s_pt_yaw;
-        if (diff > 180.0f) diff -= 360.0f;
-        else if (diff < -180.0f) diff += 360.0f;
-        s_pt_yaw = fmodf(s_pt_yaw + 0.14f * diff, 360.0f);
-        if (s_pt_yaw < 0.0f) s_pt_yaw += 360.0f;
-    }
-    g_ipc->path_yaw_deg = s_pt_yaw;
-
-    if (stationary) {
-        s_pt_gbx += 0.15f * (s->ax - s_pt_gbx);
-        s_pt_gby += 0.15f * (s->ay - s_pt_gby);
-        s_pt_vx *= 0.35f; s_pt_vy *= 0.35f;
-        if (fabsf(s_pt_vx) < 0.015f) s_pt_vx = 0.0f;
-        if (fabsf(s_pt_vy) < 0.015f) s_pt_vy = 0.0f;
-        g_ipc->path_seq++;
+    if (s->reset_path || !s_fusion.initialized || g_ipc->path_count == 0U) {
+        cm55_path_reset(s, step);
         return;
     }
 
-    float lax = (s->ax - s_pt_gbx) * 9.81f;
-    float lay = (s->ay - s_pt_gby) * 9.81f;
-    float rad = s_pt_yaw * 0.01745329f;
-    float cr = cosf(rad), sr = sinf(rad);
-    float wx = lax * sr + lay * cr;
-    float wy = lax * cr - lay * sr;
+    kepler_fusion_input_t fin = {
+        .ax = s->ax, .ay = s->ay, .az = s->az,
+        .gx = s->gx, .gy = s->gy, .gz = s->gz,
+        .mag_x = s->mag_x, .mag_y = s->mag_y, .mag_z = s->mag_z,
+        .dt_s = s->dt_s,
+        .imu_ok = true,
+        .mag_ok = (s->mag_ok != 0U),
+        .reset_path = false,
+        .step_count = (step && step->valid) ? step->count : 0U,
+        .step_ok = (step && step->valid) != 0,
+        .step_stride_m = KEPLER_STEP_STRIDE_M
+    };
+    kepler_fusion_step(&s_fusion, &fin);
+    g_ipc->path_yaw_deg = s_fusion.yaw_deg;
 
-    s_pt_vx = (s_pt_vx + wx * s->dt_s) * 0.90f;
-    s_pt_vy = (s_pt_vy + wy * s->dt_s) * 0.90f;
-    float spd2 = s_pt_vx * s_pt_vx + s_pt_vy * s_pt_vy;
-    if (spd2 > 6.25f) {
-        float inv = 2.5f / sqrtf(spd2);
-        s_pt_vx *= inv; s_pt_vy *= inv;
-    }
-    s_pt_px += s_pt_vx * s->dt_s;
-    s_pt_py += s_pt_vy * s->dt_s;
+    g_ipc->path_dist_m = s_fusion.path_dist_m;
+    if (!s_fusion.stationary || s_fusion.step_corrected || s_fusion.path_stop) {
+        float px_cm_f = s_fusion.px * 100.0f;
+        float py_cm_f = s_fusion.py * 100.0f;
+        if (isfinite(px_cm_f) && isfinite(py_cm_f)) {
+            int32_t cx_cm = (px_cm_f > 32000.0f) ? 32000 : (px_cm_f < -32000.0f) ? -32000 : (int32_t)px_cm_f;
+            int32_t cy_cm = (py_cm_f > 32000.0f) ? 32000 : (py_cm_f < -32000.0f) ? -32000 : (int32_t)py_cm_f;
 
-    float px_cm_f = s_pt_px * 100.0f;
-    float py_cm_f = s_pt_py * 100.0f;
-    if (!isfinite(px_cm_f) || !isfinite(py_cm_f)) return;
-    int32_t cx_cm = (px_cm_f > 32000.0f) ? 32000 : (px_cm_f < -32000.0f) ? -32000 : (int32_t)px_cm_f;
-    int32_t cy_cm = (py_cm_f > 32000.0f) ? 32000 : (py_cm_f < -32000.0f) ? -32000 : (int32_t)py_cm_f;
-
-    uint8_t cnt = g_ipc->path_count;
-    uint8_t hd  = g_ipc->path_head;
-    uint8_t last_idx = (cnt < 64U) ? (uint8_t)(cnt - 1U) : (uint8_t)((hd + 63U) & 63U);
-    int32_t dx = cx_cm - (int32_t)g_ipc->path_x[last_idx];
-    int32_t dy = cy_cm - (int32_t)g_ipc->path_y[last_idx];
-    int64_t d2 = (int64_t)dx * dx + (int64_t)dy * dy;
-    if (d2 >= 9) {
-        g_ipc->path_dist_m += sqrtf((float)d2) * 0.01f;
-        if (cnt < 64U) {
-            g_ipc->path_x[cnt] = (int16_t)cx_cm;
-            g_ipc->path_y[cnt] = (int16_t)cy_cm;
-            g_ipc->path_count = (uint8_t)(cnt + 1U);
-        } else {
-            g_ipc->path_x[hd] = (int16_t)cx_cm;
-            g_ipc->path_y[hd] = (int16_t)cy_cm;
-            g_ipc->path_head = (uint8_t)((hd + 1U) & 63U);
+            uint8_t cnt = g_ipc->path_count;
+            uint8_t hd  = g_ipc->path_head;
+            uint8_t last_idx = (cnt < 64U) ? (uint8_t)(cnt - 1U) : (uint8_t)((hd + 63U) & 63U);
+            int32_t dx = cx_cm - (int32_t)g_ipc->path_x[last_idx];
+            int32_t dy = cy_cm - (int32_t)g_ipc->path_y[last_idx];
+            int64_t d2 = (int64_t)dx * dx + (int64_t)dy * dy;
+            if (d2 >= 9) {
+                if (cnt < 64U) {
+                    g_ipc->path_x[cnt] = (int16_t)cx_cm;
+                    g_ipc->path_y[cnt] = (int16_t)cy_cm;
+                    g_ipc->path_count = (uint8_t)(cnt + 1U);
+                } else {
+                    g_ipc->path_x[hd] = (int16_t)cx_cm;
+                    g_ipc->path_y[hd] = (int16_t)cy_cm;
+                    g_ipc->path_head = (uint8_t)((hd + 1U) & 63U);
+                }
+            }
         }
     }
+
     g_ipc->path_seq++;
+    cm55_publish_home();
 }
 
+static kt_shared_t s_limits = KT_DEFAULT_SHARED;
 static float    s_mag_ema = 0.0f;
 static bool     s_mag_ema_init = false;
 static uint32_t s_anom_cd = 0U;
+static void publish_alert(uint8_t flags, uint8_t score)
+{
+    uint32_t seq = g_ipc->anom_seq + 1U;
+    volatile uint32_t *slot = &g_ipc->alert_ring[(seq-1U)&7U];
+    *slot = (seq<<16) | ((uint32_t)score<<8) | flags;
+    dcache_clean(slot, sizeof(*slot));
+    __DSB();
+    g_ipc->anom_flags = flags;
+    g_ipc->anom_seq = seq;
+    dcache_clean(&g_ipc->anom_seq, sizeof(uint32_t));
+    const char *wlbl = (flags & 32U) ? "FLOOD WARNING" :
+                       (flags & 16U) ? "DRONE WARNING" :
+                       (flags & 4U)  ? "RADAR MOTION" :
+                       (flags & 2U)  ? "MAGNETIC SPIKE" :
+                       (flags & 1U)  ? "SUDDEN MOTION" :
+                       (flags & 8U)  ? "LOUD AUDIO" : "ANOMALY";
+    cm55_log_warn(KLOG_TYPE_ANOM, flags, score, g_ipc->anom_hits, (int32_t)seq, 0, wlbl);
+}
+
 
 static void cm55_anomaly_detect(const aegis_sens_sample_t *s, uint8_t *out_score, uint8_t *out_flags)
 {
@@ -352,7 +473,7 @@ static void cm55_anomaly_detect(const aegis_sens_sample_t *s, uint8_t *out_score
         float ag = sqrtf(s->ax * s->ax + s->ay * s->ay + s->az * s->az);
         float dg = fabsf(ag - 1.0f);
         float gm = fabsf(s->gx) + fabsf(s->gy) + fabsf(s->gz);
-        if (dg > 0.65f || gm > 260.0f) {
+        if (dg > s_limits.accel / 100.0f || gm > s_limits.gyro * 10.0f) {
             flags |= 0x01U;
             score_f += 65.0f + dg * 25.0f;
         }
@@ -361,44 +482,35 @@ static void cm55_anomaly_detect(const aegis_sens_sample_t *s, uint8_t *out_score
         float mt = sqrtf(s->mag_x * s->mag_x + s->mag_y * s->mag_y + s->mag_z * s->mag_z);
         if (!s_mag_ema_init) { s_mag_ema = mt; s_mag_ema_init = true; }
         float dm = fabsf(mt - s_mag_ema);
-        if (mt > 190.0f || dm > 60.0f) {
+        if (mt > s_limits.mag || dm > s_limits.jump) {
             flags |= 0x02U;
             score_f += 70.0f;
         } else {
             s_mag_ema += 0.05f * (mt - s_mag_ema);
         }
     }
-    /* Legacy radar_motion is a linear SNR ratio, not m/s: 55x ~= 17.4 dB. */
-    if (s->radar_ok && s->radar_motion > 55.0f) {
+    /* CM33 qualifies range, persistence and re-arm on actual radar frames.
+     * Preserve the raw SNR in the log without triggering on it again. */
+    if (s->radar_event) {
         flags |= 0x04U;
         score_f += 60.0f;
     }
-    float mic_pk = (s->mic_l > s->mic_r) ? s->mic_l : s->mic_r;
-    /* Reduced acoustic anomaly threshold: raw microphone peak > 8000. */
-    if (mic_pk > 8000.0f) {
-        flags |= 0x08U;
-        score_f += 60.0f;
-    }
+    /* Loud-audio peak anomaly (0x08U) disabled per user request; keep Drone (0x10U) & Water (0x20U) CNN alerts. */
 
     uint8_t score = (score_f > 100.0f) ? 100U : (uint8_t)score_f;
     *out_score = score;
     *out_flags = flags;
-    g_ipc->anom_score = score;
+    /* Radar already has a dedicated popup. Never feed its one-shot score
+     * back to the other core as a second, persistent threshold warning. */
+    g_ipc->anom_score = flags == 4U ? 0U : score;
 
-    if (s_anom_cd > 0U) {
+    if (s_anom_cd > 0U && !s->radar_event) {
         s_anom_cd--;
     } else {
-        uint8_t thr = (g_ipc->cfg_anom_thresh >= 30U && g_ipc->cfg_anom_thresh <= 95U) ? g_ipc->cfg_anom_thresh : 60U;
+        uint8_t thr = s_limits.score;
         if (flags != 0U && score >= thr) {
-            const char *lbl = (flags & 0x02U) ? "ANOMALY: MAG SPIKE" :
-                              (flags & 0x01U) ? "ANOMALY: SHOCK/MOTION" :
-                              (flags & 0x04U) ? "ANOMALY: RADAR TARGET" :
-                                                "ANOMALY: ACOUSTIC";
-            strncpy(g_ipc->anom_label, lbl, sizeof(g_ipc->anom_label) - 1U);
-            g_ipc->anom_label[sizeof(g_ipc->anom_label) - 1U] = '\0';
-            g_ipc->anom_flags = (uint32_t)flags;
-            g_ipc->anom_seq++;
-            s_anom_cd = 28U; /* ~3.8 s cooldown */
+            publish_alert(flags, score);
+            if (flags & ~0x04U) s_anom_cd = 28U; /* radar has its own latch */
         }
     }
 }
@@ -429,10 +541,12 @@ int main(void)
     int sr = espeak_Initialize(AUDIO_OUTPUT_SYNCHRONOUS, 100, "/espeak-ng-data", espeakINITIALIZE_DONT_EXIT);
     espeak_SetSynthCallback(cm55_espeak_cb);
     int vr = espeak_SetVoiceByName("en");
-    espeak_SetParameter(espeakRATE, 120, 0);
-    espeak_SetParameter(espeakPITCH, 50, 0);
-    espeak_SetParameter(espeakVOLUME, 65, 0);
-    espeak_SetParameter(espeakWORDGAP, 2, 0);
+    if (sr > 0 && vr == 0) {
+        (void)espeak_SetParameter(espeakRATE, KEPLER_TTS_RATE_WPM, 0);
+        (void)espeak_SetParameter(espeakPITCH, KEPLER_TTS_PITCH, 0);
+        (void)espeak_SetParameter(espeakVOLUME, KEPLER_TTS_VOLUME, 0);
+        (void)espeak_SetParameter(espeakWORDGAP, KEPLER_TTS_WORD_GAP_10MS, 0);
+    }
 
     dcache_inval(&g_ipc->cmd_seq, 128U);
     g_ipc->wr_idx       = 0U;
@@ -444,6 +558,7 @@ int main(void)
     g_ipc->cfg_anom_en     = 1U;
     g_ipc->cfg_va_en       = 1U;
     g_ipc->cfg_log_en      = 1U;
+    g_ipc->cfg_mic_en      = 1U;
     g_ipc->cfg_anom_thresh = 60U;
     dcache_clean(&g_ipc->orb_req_seq, 32U);
 
@@ -458,7 +573,13 @@ int main(void)
     g_ipc->sens_rd_idx  = g_ipc->sens_wr_idx;
     g_ipc->path_seq     = 0U;
     g_ipc->anom_seq     = 0U;
-    dcache_clean(&g_ipc->sens_rd_idx, 512U);
+    dcache_clean(&g_ipc->sens_rd_idx, IPC_SENS_CLEAN_BYTES);
+
+    g_ipc->home_seq         = 0U;
+    g_ipc->home_dist_m      = 0.0f;
+    g_ipc->home_bearing_deg = 0.0f;
+    g_ipc->home_pose_valid  = 0U;
+    dcache_clean((const void *)&g_ipc->home_seq, 32U);
 
     extern uint32_t g_va_last_err;
     va_rslt_t va_ok = voice_assistant_init(VA_MODE_WW_SINGLE_CMD);
@@ -483,8 +604,13 @@ int main(void)
     va_event_t va_evt = VA_NO_EVENT;
     va_data_t va_data;
     bool ac_ml_ok = (IMAI_init() == 0);
-    uint32_t ac_ml_cool_cyc = 0U;
+    kepler_episode_t episode={0};
+    uint32_t ac_listened_ms=0U;
 
+    /* Gated 1-second continuous acoustic ML confirmation + EMA smoothing */
+    static kepler_audio_ema_t s_ac_gate = {0};
+    bool voice_paused = false;
+    uint32_t s_va_prev_cyc = 0U;
     uint32_t win_start = DWT->CYCCNT;
     uint32_t busy_cyc  = 0U;
     for (;;) {
@@ -493,29 +619,58 @@ int main(void)
 
         /* Voice Assistant NPU inference on 160-sample (10 ms @ 16 kHz) PDM frames */
         dcache_inval(&g_ipc->orb_req_seq, 32U);
+        /* Read a complete settings transaction from the existing M33 line. */
+        static uint8_t last_tune;
+        dcache_inval(&g_ipc->alert_ack_seq,32U);
+        uint8_t rev = g_ipc->tune_version;
+        if (rev && !(rev & 1U) && rev != last_tune) {
+            kt_shared_t next = g_ipc->tune;
+            __DMB();
+            dcache_inval(&g_ipc->alert_ack_seq,32U);
+            if (rev == g_ipc->tune_version && next.score >= 30 && next.score <= 95 &&
+                next.wpm >= 108 && next.wpm <= 200 && next.water && next.drone) {
+                if (next.drone!=s_limits.drone || next.water!=s_limits.water ||
+                    next.dhits!=s_limits.dhits || next.whits!=s_limits.whits)
+                    kepler_audio_ema_reset(&s_ac_gate);
+                if (next.mag!=s_limits.mag || next.jump!=s_limits.jump) s_mag_ema_init=false;
+                s_limits=next;
+                last_tune=rev;
+            }
+        }
         bool va_enabled   = (g_ipc->cfg_va_en != 0U);
         bool anom_enabled = (g_ipc->cfg_anom_en != 0U);
         bool log_enabled  = (g_ipc->cfg_log_en != 0U);
-        if (g_ipc->va_ready && va_enabled) {
-            static bool s_prev_va_mute = false;
-            dcache_inval((void *)&g_ipc->va_mute, 32U);
-            bool muted_now = (g_ipc->va_mute != 0U);
+        g_ipc->audio_enabled = (uint8_t)(ac_ml_ok && g_ipc->cfg_mic_en && va_enabled && g_ipc->va_ready);
+        if (!g_ipc->audio_enabled || voice_paused) {
+            g_ipc->ml_class = 0U; g_ipc->ml_conf_pct = 0U;
+            kepler_audio_ema_reset(&s_ac_gate);
+        }
+        if (g_ipc->va_ready) {
+            dcache_inval(&g_ipc->va_mute, 32U);
             dcache_inval(&g_ipc->va_wr_idx, 32U);
             uint32_t vwr = g_ipc->va_wr_idx;
             uint32_t vrd = g_ipc->va_rd_idx;
-            if (muted_now) {
-                g_ipc->va_rd_idx = vwr;
-                dcache_clean(&g_ipc->va_rd_idx, 64U);
-                s_prev_va_mute = true;
-            } else {
-                if (s_prev_va_mute) {
-                    s_prev_va_mute = false;
+            voice_step_t step = voice_step(vwr, vrd, AEGIS_VA_RING_LEN,
+                                          !va_enabled || g_ipc->va_mute, &voice_paused);
+            if (step == VOICE_FLUSH || step == VOICE_RESUME || step == VOICE_OVERRUN) {
+                if (vrd != vwr) {
                     g_ipc->va_rd_idx = vwr;
-                    dcache_clean(&g_ipc->va_rd_idx, 64U);
-                    voice_assistant_reset();
-                    vrd = vwr;
+                    dcache_clean(&g_ipc->va_rd_idx, 32U);
                 }
-            if ((vwr - vrd) >= 160U) {
+                if (step != VOICE_FLUSH) {
+                    kepler_audio_ema_reset(&s_ac_gate);
+                    g_ipc->ml_class = 0U; g_ipc->ml_conf_pct = 0U;
+                    if (step == VOICE_OVERRUN) g_ipc->va_overruns++;
+                    voice_assistant_reset();
+                    g_ipc->va_restarts++;
+                    s_va_prev_cyc = 0U;
+                }
+                if (g_ipc->va_listening || step != VOICE_FLUSH) {
+                    g_ipc->va_listening = 0U;
+                    dcache_clean(&g_ipc->va_diag_frames, 64U);
+                }
+            } else if (step == VOICE_FRAME) {
+                if (vwr - vrd > g_ipc->va_max_pending) g_ipc->va_max_pending = vwr - vrd;
                 uint32_t first_slot = vrd & (AEGIS_VA_RING_LEN - 1U);
                 if (first_slot + 160U <= AEGIS_VA_RING_LEN) {
                     dcache_inval(&g_ipc->va_pcm[first_slot], 160U * sizeof(int16_t));
@@ -527,75 +682,64 @@ int main(void)
                 for (uint32_t i = 0; i < 160U; i++) {
                     va_frame[i] = g_ipc->va_pcm[(vrd + i) & (AEGIS_VA_RING_LEN - 1U)];
                 }
+                /* A producer wrap during the copy invalidates the entire frame. */
+                dcache_inval(&g_ipc->va_wr_idx, 32U);
+                if (g_ipc->va_wr_idx - vrd > AEGIS_VA_RING_LEN) {
+                    g_ipc->va_overruns++;
+                    voice_paused = true;
+                    continue;
+                }
                 g_ipc->va_rd_idx = vrd + 160U;
                 dcache_clean(&g_ipc->va_rd_idx, 64U);
 
-                if (ac_ml_ok) {
+                if (ac_ml_ok && g_ipc->cfg_mic_en) {
+                    ac_listened_ms+=10U;
+                    /* Exact training-domain [-1, 1] normalization (no +6 dB shift that skews log-mel loudness) */
+                    const float ac_scale = 1.0f / 32768.0f;
                     for (uint32_t i = 0; i < 160U; i++) {
-                        float s = (float)va_frame[i] * (1.0f / 32768.0f);
+                        float s = (float)va_frame[i] * ac_scale;
                         (void)IMAI_enqueue(&s);
                     }
                     float out_p[4] = {0};
+                    float last_mel[20] = {0};
                     while (IMAI_dequeue(out_p) == 0) {
-                        static float   s_water_ring[20] = {0};
-                        static uint8_t s_drone_ring[20] = {0};
-                        static uint8_t s_ac_idx = 0U, s_ac_cnt = 0U;
-                        static float   s_water_sum = 0.0f;
-                        static uint8_t s_drone_hi_cnt = 0U;
-
-                        uint8_t best_c = 0U;
-                        float best_p = out_p[0];
-                        for (uint8_t c = 1U; c < 4U; c++) {
-                            if (out_p[c] > best_p) { best_p = out_p[c]; best_c = c; }
+                        kepler_acoustic_get_last_log_mel(last_mel);
+                        kepler_audio_t hit = kepler_audio_tuned(&s_limits, &s_ac_gate, out_p, last_mel, ac_listened_ms, 30U);
+                        g_ipc->ml_class    = s_ac_gate.top_model_class;
+                        g_ipc->ml_conf_pct = s_ac_gate.top_conf_pct;
+                        for (int k = 0; k < 4; k++) {
+                            int pv = (int)(s_ac_gate.last_p[k] * 100.0f + 0.5f);
+                            g_ipc->ac_p[k] = (uint8_t)((pv < 0) ? 0 : (pv > 100 ? 100 : pv));
                         }
-                        uint8_t conf = (uint8_t)(best_p * 100.0f);
-                        if (conf > 100U) conf = 100U;
-                        g_ipc->ml_class = best_c;
-                        g_ipc->ml_conf_pct = conf;
-
-                        if (s_ac_cnt >= 20U) {
-                            s_water_sum -= s_water_ring[s_ac_idx];
-                            s_drone_hi_cnt -= s_drone_ring[s_ac_idx];
-                        } else {
-                            s_ac_cnt++;
+                        {
+                            int td = (int)(s_ac_gate.tdiff_ema * 100.0f + 0.5f);
+                            int fs = (int)(s_ac_gate.fstd_ema  * 100.0f + 0.5f);
+                            int mn = (int)(s_ac_gate.mel_mean_ema * 10.0f + (s_ac_gate.mel_mean_ema >= 0.0f ? 0.5f : -0.5f));
+                            int rl = (int)(s_ac_gate.mel_roll_ema * 10.0f + (s_ac_gate.mel_roll_ema >= 0.0f ? 0.5f : -0.5f));
+                            g_ipc->ac_tdiff_x100 = (uint8_t)((td < 0) ? 0 : (td > 255 ? 255 : td));
+                            g_ipc->ac_fstd_x100  = (uint8_t)((fs < 0) ? 0 : (fs > 255 ? 255 : fs));
+                            g_ipc->ac_mel_mn_x10 = (int8_t)((mn < -128) ? -128 : (mn > 127 ? 127 : mn));
+                            g_ipc->ac_mel_rl_x10 = (int8_t)((rl < -128) ? -128 : (rl > 127 ? 127 : rl));
+                            g_ipc->ac_whits_3s   = s_ac_gate.last_w3s;
+                            g_ipc->ac_dhits_3s   = s_ac_gate.last_d3s;
+                            g_ipc->ac_wbkts_3s   = s_ac_gate.last_wbkts;
+                            g_ipc->ac_dbkts_3s   = s_ac_gate.last_dbkts;
+                            dcache_clean(&g_ipc->home_seq, 32U);
                         }
-                        float wp = out_p[3];
-                        uint8_t dh = (out_p[1] > 0.9f) ? 1U : 0U;
-                        s_water_ring[s_ac_idx] = wp;
-                        s_drone_ring[s_ac_idx] = dh;
-                        s_water_sum += wp;
-                        s_drone_hi_cnt += dh;
-                        s_ac_idx = (uint8_t)((s_ac_idx + 1U) % 20U);
 
-                        uint32_t now_c = DWT->CYCCNT;
-                        if (anom_enabled && s_ac_cnt >= 20U &&
-                            (ac_ml_cool_cyc == 0U || (now_c - ac_ml_cool_cyc) >= (SystemCoreClock * 2U))) {
-                            if (s_water_sum > 5.0f) {
-                                ac_ml_cool_cyc = now_c;
-                                snprintf(g_ipc->anom_label, sizeof(g_ipc->anom_label), "FLOOD WARNING");
-                                g_ipc->anom_flags |= 8U;
-                                g_ipc->anom_score = (uint8_t)((s_water_sum * 5.0f > 100.0f) ? 100.0f : (s_water_sum * 5.0f));
-                                __DSB();
-                                g_ipc->anom_seq++;
-                            } else if (s_drone_hi_cnt > 10U) {
-                                ac_ml_cool_cyc = now_c;
-                                snprintf(g_ipc->anom_label, sizeof(g_ipc->anom_label), "DRONE WARNING");
-                                g_ipc->anom_flags |= 8U;
-                                g_ipc->anom_score = (uint8_t)((s_drone_hi_cnt * 5U > 100U) ? 100U : (s_drone_hi_cnt * 5U));
-                                __DSB();
-                                g_ipc->anom_seq++;
-                            }
+                        if (!anom_enabled || ac_listened_ms<4000U || g_ipc->va_listening) hit=K_AUDIO_UNKNOWN;
+                        if (kepler_episode(&episode,&s_limits,ac_listened_ms,s_ac_gate.top_model_class,
+                                           s_ac_gate.top_conf_pct,hit)) {
+                            uint8_t conf = s_ac_gate.top_conf_pct;
+                            g_ipc->anom_hits = s_ac_gate.gate.last_confirm_hits;
+                            dcache_clean(&g_ipc->orb_req_seq, 32U);
+                            publish_alert((hit == K_AUDIO_WATER) ? 32U : 16U, conf);
                         }
-                        dcache_clean(&g_ipc->sens_rd_idx, 512U);
+                        dcache_clean(&g_ipc->sens_rd_idx, 32U);
                     }
                 }
 
                 {
-                    static uint32_t s_va_prev_cyc = 0U;
-                    static uint32_t s_vad_hang = 0U;
-                    static uint8_t  s_vad_on_cnt = 0U;
-                    static int16_t  s_preroll[12][160];
-                    static uint8_t  s_pr_head = 0U, s_pr_cnt = 0U;
                     uint32_t now_cyc = DWT->CYCCNT;
                     uint32_t dt_us = (s_va_prev_cyc != 0U) ? ((now_cyc - s_va_prev_cyc) / (SystemCoreClock / 1000000U)) : 10000U;
                     s_va_prev_cyc = now_cyc;
@@ -616,55 +760,29 @@ int main(void)
                     if (pk > g_ipc->va_diag_peak) g_ipc->va_diag_peak = pk;
                     g_ipc->va_diag_clip += clips;
 
-                    /* Fast-response gate: require >=30ms (3 frames) of rms>=450. */
-                    if (frm_rms >= 450U) {
-                        if (s_vad_hang > 0U) {
-                            s_vad_hang = 45U; /* 450 ms hangover */
-                        } else {
-                            if (s_vad_on_cnt < 10U) s_vad_on_cnt++;
-                            if (s_vad_on_cnt >= 3U) {
-                                if (s_pr_cnt > 0U) {
-                                    uint8_t start = (uint8_t)((s_pr_head + 12U - s_pr_cnt) % 12U);
-                                    for (uint8_t p = 0U; p < s_pr_cnt; p++) {
-                                        va_evt = VA_NO_EVENT;
-                                        memset(&va_data, 0, sizeof(va_data));
-                                        (void)voice_assistant_process(s_preroll[(start + p) % 12U], &va_evt, &va_data);
-                                    }
-                                    s_pr_cnt = 0U;
-                                }
-                                s_vad_hang = 45U;
-                            } else {
-                                memcpy(s_preroll[s_pr_head], va_frame, sizeof(va_frame));
-                                s_pr_head = (uint8_t)((s_pr_head + 1U) % 12U);
-                                if (s_pr_cnt < 12U) s_pr_cnt++;
-                                memset(va_frame, 0, sizeof(va_frame));
-                            }
-                        }
-                    } else if (s_vad_hang > 0U) {
-                        s_vad_hang--;
-                        s_vad_on_cnt = 0U;
-                    } else {
-                        s_vad_on_cnt = 0U;
-                        memcpy(s_preroll[s_pr_head], va_frame, sizeof(va_frame));
-                        s_pr_head = (uint8_t)((s_pr_head + 1U) % 12U);
-                        if (s_pr_cnt < 12U) s_pr_cnt++;
-                        memset(va_frame, 0, sizeof(va_frame));
-                    }
                 }
 
+                /* DEEPCRAFT SOD owns speech detection. Feed silence too, so NLU
+                 * timeouts advance and no wake event is lost to preroll replay. */
                 va_evt = VA_NO_EVENT;
                 memset(&va_data, 0, sizeof(va_data));
-                bool active_audio = false;
-                for (uint32_t i = 0; i < 160U; i++) {
-                    if (va_frame[i] != 0) { active_audio = true; break; }
-                }
-                if (active_audio && voice_assistant_process(va_frame, &va_evt, &va_data) == VA_RSLT_SUCCESS) {
+                g_ipc->va_diag_calls++;
+                va_rslt_t status = voice_assistant_process(va_frame, &va_evt, &va_data);
+                if (status != VA_RSLT_SUCCESS) {
+                    g_ipc->va_errors++;
+                    g_ipc->va_listening = 0U;
+                } else {
                     if (va_evt == VA_EVENT_WW_DETECTED) g_ipc->va_diag_ww_det++;
                     else if (va_evt == VA_EVENT_WW_NOT_DETECTED) g_ipc->va_diag_ww_not++;
                     else if (va_evt == VA_EVENT_CMD_DETECTED) g_ipc->va_diag_cmd_det++;
                     else if (va_evt == VA_EVENT_CMD_TIMEOUT || va_evt == VA_EVENT_CMD_SILENCE_TIMEOUT) g_ipc->va_diag_cmd_to++;
                     if (va_evt == VA_EVENT_WW_DETECTED || va_evt == VA_EVENT_CMD_DETECTED ||
                         va_evt == VA_EVENT_CMD_TIMEOUT || va_evt == VA_EVENT_CMD_SILENCE_TIMEOUT) {
+                        char cbuf[256] = {0};
+                        bool publish_va_evt = true;
+
+                        g_ipc->va_listening = (va_evt == VA_EVENT_WW_DETECTED);
+                        dcache_clean(&g_ipc->va_diag_frames, 64U);
                         g_ipc->va_event  = (uint32_t)va_evt;
                         g_ipc->va_intent = (int32_t)va_data.intent_index;
                         g_ipc->va_cmd_text[0] = '\0';
@@ -678,19 +796,39 @@ int main(void)
                                 g_ipc->va_var_val[vi]  = (int32_t)va_data.variable[vi].value;
                                 g_ipc->va_var_unit[vi] = (int32_t)va_data.variable[vi].unit_idx;
                             }
-                            char cbuf[128] = {0};
                             if (voice_assistant_get_command(cbuf) == VA_RSLT_SUCCESS) {
                                 memcpy(g_ipc->va_cmd_text, cbuf, sizeof(g_ipc->va_cmd_text) - 1U);
                                 g_ipc->va_cmd_text[sizeof(g_ipc->va_cmd_text) - 1U] = '\0';
                             }
+                            /* Scope lights_on_or_off strictly to "lights on" / "lights off";
+                             * CM33 remains the sole writer of flashlight_mode. */
+                            if (va_data.intent_index == KEPLER_ASSITANT_INTENT_lights_on_or_off) {
+                                bool valid_on_off = (nvar >= 1) &&
+                                    (va_data.variable[0].value == KEPLER_ASSITANT_VARIABLE_onoroff_on ||
+                                     va_data.variable[0].value == KEPLER_ASSITANT_VARIABLE_onoroff_off);
+                                bool valid_text = (cbuf[0] == '\0') || (strstr(cbuf, "lights") != NULL);
+                                if (!valid_on_off || !valid_text) {
+                                    publish_va_evt = false;
+                                }
+                            }
                         }
-                        dcache_clean((const void *)&g_ipc->va_num_var, 64U);
-                        g_ipc->va_cmd_seq++;
-                        dcache_clean(&g_ipc->va_rd_idx, 64U);
+                        if (publish_va_evt) {
+                            if (va_evt == VA_EVENT_WW_DETECTED) {
+                                cm55_log_warn(KLOG_TYPE_VA_WW, 0U, 0U, 1U, 0, 0, "WAKE WORD");
+                            } else if (va_evt == VA_EVENT_CMD_DETECTED) {
+                                cm55_log_warn(KLOG_TYPE_VA_CMD, (uint8_t)va_data.num_var, 0U, 1U,
+                                              (int32_t)va_data.intent_index,
+                                              (va_data.num_var > 0) ? (int32_t)va_data.variable[0].value : -1,
+                                              (cbuf[0] != '\0') ? cbuf : "VOICE CMD");
+                            }
+                            dcache_clean((const void *)&g_ipc->va_num_var, 64U);
+                            g_ipc->va_cmd_seq++;
+                            dcache_clean(&g_ipc->va_rd_idx, 64U);
+                        }
                     }
                 }
+                dcache_clean(&g_ipc->va_diag_frames, 64U);
                 did_work = true;
-            }
             }
         }
 
@@ -715,7 +853,13 @@ int main(void)
             s_tts_reset_phase = true;
             g_ipc->last_samples = 1U;
             dcache_clean(&g_ipc->magic, 32U);
-            if (text[0] != '\0' && g_ipc->m55_sr > 0U) {
+            dcache_inval(&g_ipc->rd_idx, 32U);
+            if (text[0] != '\0' && g_ipc->m55_sr > 0U && g_ipc->cancel_seq != cmd) {
+                static int applied_rate = KEPLER_TTS_RATE_WPM;
+                if (s_limits.wpm != applied_rate) {
+                    (void)espeak_SetParameter(espeakRATE, s_limits.wpm, 0);
+                    applied_rate = s_limits.wpm;
+                }
                 espeak_Synth(text, strlen(text) + 1U, 0U, POS_CHARACTER, 0U, espeakCHARS_AUTO, NULL, NULL);
             }
 
@@ -728,27 +872,29 @@ int main(void)
             dcache_inval(&g_ipc->va_wr_idx, 32U);
             g_ipc->va_rd_idx = g_ipc->va_wr_idx;
             dcache_clean(&g_ipc->va_rd_idx, 64U);
-            if (g_ipc->va_ready) voice_assistant_change_state(VA_RUN_WWD);
+            voice_paused = true; /* reset both recognition stages after playback */
             did_work = true;
         }
 
-        /* Real-time CM33->CM55 Sensor Stream: Vector Map + Continuous Anomaly + 65% Auto-Prune Log */
+        /* Real-time CM33->CM55 Sensor Stream: Vector Map + Continuous Anomaly + rolling log */
         dcache_inval(&g_ipc->sens_wr_idx, 32U);
         uint32_t swr = g_ipc->sens_wr_idx;
         uint32_t srd = g_ipc->sens_rd_idx;
         while (srd != swr) {
             uint32_t slot = srd & (AEGIS_SENS_RING_LEN - 1U);
             dcache_inval(&g_ipc->sens_ring[slot], sizeof(aegis_sens_sample_t));
+            dcache_inval(&g_ipc->step_ring[slot], sizeof(g_ipc->step_ring[slot]));
             aegis_sens_sample_t smp = g_ipc->sens_ring[slot];
+            aegis_step_sample_t step = g_ipc->step_ring[slot];
             srd++;
             g_ipc->sens_rd_idx = srd;
 
             uint8_t ascore = 0U, aflags = 0U;
-            cm55_path_update(&smp);
+            cm55_path_update(&smp, &step);
             if (anom_enabled) cm55_anomaly_detect(&smp, &ascore, &aflags);
             else g_ipc->anom_score = 0U;
             if (log_enabled) cm55_log_sample(&smp, ascore, aflags);
-            dcache_clean(&g_ipc->sens_rd_idx, 512U);
+            dcache_clean(&g_ipc->sens_rd_idx, IPC_SENS_CLEAN_BYTES);
             did_work = true;
         }
 
@@ -759,6 +905,7 @@ int main(void)
 
         uint32_t elapsed = DWT->CYCCNT - win_start;
         if (elapsed >= 200000000U) {
+            (void)cm55_log_uptime_ms();
             uint32_t pct = (uint32_t)(((uint64_t)busy_cyc * 100ULL) / (uint64_t)elapsed);
             if (pct > 100U) pct = 100U;
             g_ipc->m55_load_pct = (g_ipc->m55_load_pct * 2U + pct) / 3U;

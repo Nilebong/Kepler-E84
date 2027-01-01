@@ -1,55 +1,175 @@
-# KEPLER-E84 — Edge AI Tactical Sensor Cyberdeck
+![KEPLER-E84 — Offline Edge AI Field Recorder in Edge City](assets/Cover/kepler-banner.jpg)
 
-**Infineon PSOC™ Edge AI Boss Battle Entry (`KIT_PSE84_AI`)**
+# KEPLER E84 — It remembers what you missed.
 
-KEPLER-E84 is a standalone, dual-core + Ethos-U55 NPU edge-AI cyberdeck built on the **Infineon PSOC™ Edge E84 AI Kit (`PSE846GPS2DBZC4A`)** using **ModusToolbox™** and **DEEPCRAFT™ AI Suite**.
+[![Main demonstration video poster — click to jump to demonstration videos](assets/Demonstrations/01-demo.jpg)](#additional-demonstration-videos)
 
----
-
-## Architecture Overview
-
-| Core | Role | Key Workloads |
-| :--- | :--- | :--- |
-| **`proj_cm33_s`** | Secure Root | Clocks, pins, PPC peripheral firewalls (`SCB0/3/10`, `I3C`, `PDM0`, `TDM0_TX`, `SDHC0`, `U55`) |
-| **`proj_cm33_ns`** | Sensor & UI Host (FreeRTOS) | 60 GHz Radar Q15 MTI/DFT, BMI270 IMU, SHT40/DPS368 Env, BMM350 I3C Mag, CYW55513 Wi-Fi/BLE scan, ILI9341 TFT + XPT2046 Touch HUD, TLV320DAC3100 audio & chimes |
-| **`proj_cm55`** + **Ethos-U55 NPU** | Edge AI & DSP Core | DEEPCRAFT™ `Kepler_assitant` Voice AI (`"OK Kepler"`, 28 intents), DEEPCRAFT™ `conv2d-medium-balanced-0` `Int8x8` acoustic classifier (`DRONE` / `WATER` / `SAFE`), eSpeak NG TTS synthesis, 3D Plasma Orb rendering, inertial path mapping, anomaly fusion & external flash logging |
+> **Main Demonstration Video:** Click the poster above to jump to the demonstration videos section (hosted video URLs will be linked here once published). No full `.mp4` video files are stored in this repository.
 
 ---
 
-## Hardware & Peripherals (`KIT_PSE84_AI`)
+## Project Overview & PSOC Edge City Story
 
-### External Display & Touch (`J14`, 3.3 V `VDDIO6`, `SCB10`)
-- **ILI9341 320×240 TFT:** `SCK=P16_0`, `MOSI=P16_1`, `MISO=P16_2`, `CS=P16_6`, `DC=P16_4`, `RST=P16_5`, `BL(PWM)=P17_5`
-- **XPT2046 Resistive Touch:** `T_CLK=P16_0`, `T_DIN=P16_1`, `T_DO=P16_2`, `T_CS=P17_3`
-- **Haptic / Plasma Containment LEDs:** `P17_4`
+In **Pump Station 07** — our field scenario for **PSOC Edge City** (*Infineon Boss Battle in the AI Arena*) — brief acoustic or motion events happen while a technician's hands are busy inside a hatch. By the time you look up, the sound has stopped.
 
-### Onboard Sensors, Memory & Audio
-- **60 GHz Radar (`BGT60TR13C`):** `SCB3` (`P21_4..7`, `INT=P20_3`, `RST=P20_7`), Q15 MTI + 16-bin DFT
-- **6-Axis IMU (`BMI270`):** `SCB0` (`0x68`)
-- **Environmental (`SHT40` + `DPS368`):** `SCB0` (`0x44`, `0x77`)
-- **Magnetometer (`BMM350`):** `I3C` (`P3_0`, `P3_1`)
-- **Stereo PDM Mics (`PDM0`):** `P8_5`, `P8_6` (16 kHz feed to CM55 Voice AI & Acoustic Classifier)
-- **Speaker Amp (`TLV320DAC3100`):** `SCB0` (`0x18`) + `TDM0_TX` (`P12_3`, `P21_1..3`)
-- **Wi-Fi 6 / BLE (`CYW55513`):** `SDHC0` + `WICED_BLE`
-- **External Memory:** 16 MB HyperRAM (`S70KS1283` @ `0x64000000`) + 48 MB External Flash (`S25HS512T`)
+**KEPLER-E84** is a fully offline, handheld field recorder and voice-driven cyberdeck built around the **Infineon `KIT_PSE84_AI`** (`PSE846GPS2DBZC4A`: Cortex-M33 @ 200 MHz, Cortex-M55 @ 400 MHz, and Ethos-U55 NPU @ 400 MHz). Inspired by the Infineon Team's *Survival Sensor Box*, it uses peripheral flask lighting so anomalies catch your eye immediately — **and** keeps a structured session log so you can ask *"Hey Kepler, what happened?"* minutes later and hear an exact synthesized spoken account of what occurred, when it started, how many detections merged into the same incident, and whether anything new happened since you last asked.
+
+- **Try the incident logic with no hardware:** Open [`experiments/Ask-Kepler.html`](experiments/Ask-Kepler.html) in any browser to test how moving a second water-like detection from `6 s` to `7 s` — or dropping the first queued reply — changes Kepler's follow-up spoken answer using real outputs from `kepler_reply.h`.
 
 ---
 
-## DEEPCRAFT™ AI Models
-1. **Voice Assistant (`proj_cm55/va/Kepler_assitant/`):** Wake word `"OK Kepler"`, 28 intents, 3 extracted variables (`target`, `onoroff`, `percent_of_volume`).
-2. **Acoustic Classifier (`proj_cm55/acoustic_ml/`):** `conv2d-medium-balanced-0` (`Int8x8`, `36,720 B` model, `16,384 B` arena, `48,661` Ethos-U55 NPU cycles) classifying `drone`, `water`, and `safe_ambient` with 20-prediction sliding-window alerts (`FLOOD WARNING`, `DRONE WARNING`).
+## Key Capabilities
+
+- **Dual-listener shared microphone path:** `16 kHz` PDM capture (`IM73D122V01`) on Cortex-M33 feeds both the **DEEPCRAFT™ Voice Assistant** (`"Hey Kepler"`, **28 intents**, 3 slot variables) and the **Ethos-U55 acoustic CNN** (`drone`, `safe_ambient`, `water`, `unlabeled`) simultaneously with `ovf = 0`.
+- **Sustained physics gating:** Multi-feature acoustic EMA gate (`proj_cm55/kepler_audio_gate.h`) separates sustained water/drone sounds from short spikes and speech transients before raising alerts.
+- **Session incident memory & stateful replies:** `kepler_brief.h` merges repeated flags within a `6 s` window while preserving peak confidence and hit count; `kepler_reply.h` tracks the last **accepted** speech queue commit so follow-up questions accurately report *"No new incidents since you asked."* or count new detections.
+- **Offline dynamic speech synthesis:** On-device **eSpeak NG** (`proj_cm55/espeak`, GPL-3.0-or-later) on Cortex-M55 generates live sentences combining temperatures, incident ages, and detection counts through the `TLV320DAC3100` Class-D amp (`J8`), gated by `va_mute` echo suppression.
+- **60 GHz radar with zone qualification:** `BGT60TR13C` on `SCB3` SPI runs bounded Q15 `128×16` FFT, slow-time MTI, lag-1 Doppler, `OS-CFAR`, and `kepler_radar_zone.h` (`3.0–4.0 m` default band) to ignore close hand reflections near the TFT.
+- **Multi-sensor suite & 320 × 240 cyberdeck HUD:** `BMI270` IMU, `BMM350` magnetometer (`I3C`), `SHT40` temp/humidity, `DPS368` barometer, `CYW55513` Wi-Fi 6 + BLE 5.4 scanners, dirty-rect SPI DMA on `ILI9341` + `XPT2046` touch, 3 themes (`Matrix`, `Violet`, `Amber`), and `SET → TUNE` live session tuning.
+- **Physical actuation & peripheral lighting:** 3 translucent flask light pipes (`G:V`, `B:B`, `G:W` + matching backlights) driven by `50 kHz` hardware PWM, isolated manual tactical flashlight (`P17_4`), slew-limited `180°` micro servo (`P17_7`), and `J5` gloved-hand switches (`P9_0..P9_3`).
 
 ---
 
-## Build & Flash (ModusToolbox™ 3.9)
+## System Architecture Diagram
 
-From `modus-shell`:
-```bash
-make build -j4 && make program
-```
-Open a serial terminal at **115200 baud** on the KitProg3 USB-C (`J1`) port to view live telemetry (`T`, `P`, `ACC`, `MAG`, `RDR_SNR`, `M33%`, `M55%`, `AI_AUD`, `VA_DIAG`, `BLE`).
+![KEPLER-E84 System Architecture](assets/Diagrams/01-system.png)
+
+*Three-processor dataflow across **Cortex-M33** (`proj_cm33_s` + `proj_cm33_ns` FreeRTOS), cache-line-aligned shared memory (`SOCMEM_RAM` @ `0x262FC000`), and **Cortex-M55 + Ethos-U55** (`proj_cm55`). See [`docs/Architecture.md`](docs/Architecture.md) and [`assets/Diagrams/`](assets/Diagrams/) for all 14 engineering figures.*
 
 ---
 
-## Screenshots & Demo
-*(DEEPCRAFT™ Studio training, confusion matrix, and hardware photos will be added to `docs/screenshots/`.)*
+## Dashboard Screenshot Gallery
+
+![KEPLER-E84 12-Screen TFT Dashboard Gallery](assets/Dashboard/09_kepler_ui_gallery.png)
+
+*Real `320×240` RGB565 framebuffer captures (nearby Wi-Fi SSIDs and BLE MAC redacted in the composite). Open [`assets/Dashboard/Gallery.html`](assets/Dashboard/Gallery.html) to browse all 23 selected screens individually in [`assets/Dashboard/Selected/`](assets/Dashboard/Selected/).*
+
+![Water alert animated capture](assets/Demonstrations/water-alert.gif)
+
+---
+
+## Performance and Evaluation Results
+
+| Metric | Result |
+|---|---:|
+| Acoustic classifier test accuracy | **93.93%** |
+| Test F1 score | **94.12%** |
+| Model parameters | **25,842** |
+| Model memory | **36,720 bytes** |
+| Scratch memory | **16,384 bytes** |
+| Voice intents | **28** |
+| Cortex-M33 average load | **26.92%** |
+| Cortex-M55 average load | **11.76%** |
+| Dashboard resolution | **320 × 240** |
+| Cloud dependency during inference | **None** |
+
+> **Measurement disclosures:**
+> - **Acoustic classifier metrics** (`93.93%` test accuracy, `94.12%` Studio-reported test F1, `25,842` parameters) are **saved pre-quantization evaluation results** from DEEPCRAFT™ Studio (`conv2d-medium-balanced-0`, `62,944` test windows across 4 sessions). Recomputing macro-averaged F1 directly from `results/audit.json` yields `92.44%` (drone `93.45%`, safe_ambient `95.70%`, water `88.19%`). Overlapping `SubAvg` windows and multi-room unseen backgrounds remain disclosed limitations.
+> - **Processor loads** (`26.92%` M33 average, `11.76%` M55 average) are estimates computed from **25 paired UART samples** saved in [`results/cpu-samples.csv`](results/cpu-samples.csv) (M33 range `22–47%`, M55 range `0–39%`).
+> - Full linker allocations live in [`results/memory-dec30.csv`](results/memory-dec30.csv), confusion matrices in [`results/audit.json`](results/audit.json), and UART excerpts in [`results/uart-excerpts.txt`](results/uart-excerpts.txt).
+
+---
+
+## Hardware Requirements and Pin Connections
+
+Core build: **Infineon `KIT_PSE84_AI`**, **`2.8"` `ILI9341` SPI TFT + `XPT2046` touch**, compatible speaker on **`J8`**, **`J5` switches** (`UP`/`DOWN`/`PB1`/`PB2`), **3 flask diffusers + LEDs**, **`2× D882P` NPN drivers**, **flashlight LED**, **`180°` micro servo**, salvaged DVD-drive chassis, and `43 × 95 mm` copper-clad scrap PCB spine. *(Prototype handheld power uses `2× 18650 3.7 V 2,200 mAh` cells + `TP4056`; USB power is recommended for bench reproduction.)*
+
+| Function | Board Pin | Header | Voltage / Timer |
+|---|---|---|---|
+| `DOWN` switch | `P9_0` | `J5.2` | `1.8 V`, internal pull-up |
+| `UP` switch | `P9_1` | `J5.3` | `1.8 V`, internal pull-up |
+| `SW2 / PB2` (lamp toggle; hold `800 ms`: Sensor Menu) | `P9_2` | `J5.4` | `1.8 V`, internal pull-up |
+| `SW1 / PB1` (select / ack; hold `800 ms`: back) | `P9_3` | `J5.5` | `1.8 V`, internal pull-up |
+| TFT `CS` / `DC` / `RST` / `BL` | `P16_6` / `P16_4` / `P16_5` / `P17_5` | `J14` | `3.3 V`, `SCB10` SPI (`25 MHz`) |
+| Touch `CS` (`XPT2046`) | `P17_3` | `J14.16` | `3.3 V`, shared `SCB10` |
+| Green + White flask LEDs | `P17_2` | `J14.15` | `3.3 V`, `50 kHz` PWM (`CNT258`) |
+| Blue flask + backlight LEDs | `P17_0` | `J14.17` | `3.3 V`, `50 kHz` PWM (`CNT256`) |
+| Violet flask + backlight LEDs | `P16_7` | `J14.11` | `3.3 V`, `50 kHz` PWM (`CNT279`) |
+| Flashlight LED (`D882P` low-side) | `P17_4` | `J14.14` | `3.3 V`, `50 kHz` PWM (`CNT260`) |
+| `180°` Micro Servo | `P17_7` | `J14.4` | `3.3 V`, `50 Hz` PWM (`CNT7`) |
+
+See [`hardware/BOM.csv`](hardware/BOM.csv), [`hardware/Pinout.md`](hardware/Pinout.md), [`hardware/Schematics/`](hardware/Schematics/), [`hardware/Assembly/`](hardware/Assembly/), and [`docs/Hardware.md`](docs/Hardware.md).
+
+> **As-built hardware note:** This bench prototype omits external inline LED current-limiting resistors and `D882P` base resistors; readers constructing a permanent build should size resistors for their own parts. The Cirkit Designer layout prints `2600 mAh` placeholder cell art (installed cells are `2200 mAh`).
+
+---
+
+## Installation, Compilation and Programming Instructions
+
+1. Install **ModusToolbox™ 3.9** (Eclipse IDE, Library Manager, ModusShell, GCC_ARM, OpenOCD, KitProg3 drivers).
+2. Clone or extract this repository into your ModusToolbox workspace and import the **top-level directory** (the one containing `Makefile`, `proj_cm33_s/`, `proj_cm33_ns/`, and `proj_cm55/`).
+3. Fetch external dependencies listed in `proj_cm33_ns/deps/*.mtb` and `proj_cm55/deps/*.mtb`:
+   ```sh
+   make getlibs
+   ```
+   *(Or open **Library Manager 2.80** from the Quick Panel and click **Update**.)*
+4. Build all three targets and confirm `build/app_combined.hex` is generated:
+   ```sh
+   make build -j4
+   ```
+   *(Note: clean builds compile ~950 objects in `proj_cm33_ns` and emit harmless upstream `lwip/errno.h` redefinition warnings; incremental builds are much faster.)*
+5. Program all three cores from the **top-level** application folder (not `proj_cm33_ns` alone, which only flashes `CM33_NS`):
+   ```sh
+   make program
+   ```
+6. Open USB-UART at **`115200` baud** and verify `CM55 BOOTED`, `CM55 ESPEAK READY`, and `INTRO: complete, dashboard active`.
+7. **No board?** Compile and run the desktop C11 checks in [`experiments/`](experiments/):
+   ```sh
+   cc -std=c11 -Wall -Wextra -Iproj_cm33_ns experiments/replay.c -lm -o replay && ./replay
+   cc -std=c11 -Wall -Wextra -Iproj_cm33_ns experiments/ask_twice.c -lm -o ask_twice && ./ask_twice
+   cc -std=c11 -Wall -Wextra -I. experiments/checks.c -lm -o checks && ./checks
+   ```
+
+Detailed build notes, `.mtb` versions, and debugging live in [`docs/Firmware.md`](docs/Firmware.md) and [`docs/Troubleshooting.md`](docs/Troubleshooting.md).
+
+---
+
+## AI Model Training Instructions
+
+- **Acoustic classifier (`conv2d-medium-balanced-0`):** Captured on-device via `mtb-example-psoc-edge-ml-deepcraft-data-collection` over Wi-Fi (`COM13` Imagimob TSP Shell, port **`14325`**), transformed with streaming `512`-sample Hann FFT + Frobenius norm + `20`-band Mel (`50–8000 Hz`) + Log + **`SubAvg`** (`50×20` context patch), trained in DEEPCRAFT™ Studio, and exported via Vela `int8×8`. Full steps: [`docs/AI-Training.md`](docs/AI-Training.md), [`models/Dataset-Description.md`](models/Dataset-Description.md), [`models/Acoustic-Classifier/README.md`](models/Acoustic-Classifier/README.md), and [`models/Training-Results/`](models/Training-Results/).
+- **Voice Assistant (`"Hey Kepler"`):** Built in the DEEPCRAFT™ Voice Assistant web editor with **28 intents** and **3 slot variables** (`target`, `onoroff`, `percent_of_volume`), exported to `proj_cm55/va/Kepler_assitant/`. Full steps: [`docs/Voice-Assistant.md`](docs/Voice-Assistant.md) and [`models/Voice-Assistant/README.md`](models/Voice-Assistant/README.md).
+
+---
+
+## Known Limitations
+
+- **Saved acoustic evaluation vs. real rooms:** Studio metrics come from overlapping windows in recorded sessions; unseen multi-room false-alarm rates per hour remain unmeasured.
+- **Volatile HyperRAM staging:** Session logs (`KLG2`) stage in HyperRAM; power loss clears unsaved session history until dual-core RAM-resident NOR commits are completed.
+- **Dead-reckoning map drift:** Residual accelerometer bias grows as `½ b t²`; the plotted path and Wi-Fi RSSI gradient pointer (`common_ui/kepler_radio.h`) are experimental diagnostics rather than validated navigation.
+- **Prototype power & resistors:** No measured battery runtime or charge-under-load validation; bench prototype omits inline LED/base resistors.
+- **Licensing review pending for combined binary releases:** See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and **Credits and Licensing** below.
+
+Full engineering disclosure: [`docs/Limitations.md`](docs/Limitations.md).
+
+---
+
+## Additional Demonstration Videos
+
+Full `.mp4` videos are intentionally excluded from GitHub. Replace the pending URL placeholders below with hosted YouTube/Hackster links after upload.
+
+| # | Video | Duration | Preview Poster | Hosted Link |
+|---:|---|---:|---|---|
+| 1 | Main Sci-Fi Demo (`kepler_scifi_demo.mp4`) | `5:08` | [`01-demo.jpg`](assets/Demonstrations/01-demo.jpg) | *Hosted link pending upload* |
+| 2 | Technical Deep-Dive Explainer | `3:37` | [`02-deep-dive.jpg`](assets/Demonstrations/02-deep-dive.jpg) | *Hosted link pending upload* |
+| 3 | Full Voice Assistant Demo (All Commands) | `6:39` | [`03-voice.jpg`](assets/Demonstrations/03-voice.jpg) | *Hosted link pending upload* |
+| 4 | Full UI Dashboard Demo | `2:55` | [`04-dashboard.jpg`](assets/Demonstrations/04-dashboard.jpg) | *Hosted link pending upload* |
+| 5 | DEEPCRAFT™ Studio Training Walkthrough | `13:47` | [`05-studio.jpg`](assets/Demonstrations/05-studio.jpg) | *Hosted link pending upload* |
+| 6 | Bonus System Trace | `0:40` | [`06-trace.jpg`](assets/Demonstrations/06-trace.jpg) | *Hosted link pending upload* |
+| 7 | ModusToolbox™ Library Manager 2.80 | `1:27` | [`07-libraries.jpg`](assets/Demonstrations/07-libraries.jpg) | *Hosted link pending upload* |
+
+---
+
+## Credits and Licensing
+
+- **No blanket MIT license is applied to this repository.**
+- **Infineon EULA** is preserved verbatim in [`LICENSE`](LICENSE). Makefiles carry their original `Apache-2.0` SPDX headers.
+- **Speech synthesis by [eSpeak NG](https://github.com/espeak-ng/espeak-ng)**, based on eSpeak by Jonathan Duddington, carried forward by Reece H. Dunn and contributors (**GPL-3.0-or-later**). Full texts and file hashes: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), [`licenses/GPL-3.0.txt`](licenses/GPL-3.0.txt), [`licenses/Unicode-notice.txt`](licenses/Unicode-notice.txt), [`licenses/speech-files.csv`](licenses/speech-files.csv).
+- **Generated DEEPCRAFT™ / Imagimob files** (`proj_cm55/acoustic_ml/model.*`, `proj_cm55/va/Kepler_assitant/*`, `proj_cm55/va/voice_assistant.*`) retain their original copyright headers; verify redistribution permissions against applicable EULAs and the [Infineon Boss Battle contest rules](https://www.hackster.io/contests/infineon-boss-battle/rules) before any binary release.
+- **Inspiration & references:** [Infineon Survival Sensor Box](https://www.hackster.io/Infineon_Team/survival-sensor-box-taking-on-the-psoc-edge-ai-boss-battle-9e7664), [KIT_PSE84_AI IMU Project](https://www.hackster.io/Infineon_Team/psoc-edge-e84-ai-kit-imu-513cb5), [KIT_PSE84_AI Microphone Example](https://www.hackster.io/Infineon_Team/psoc-edge-ai-kit-microphone-2f4b32), and Clark Jarvis's DEEPCRAFT™ Voice Assistant tutorial.
+
+---
+
+## Author — Dipesh Patel
+
+Built for the **Infineon PSOC™ Edge AI Boss Battle** on Hackster.io.  
+Repository: [`Nilebong/Kepler-E84`](https://github.com/Nilebong/Kepler-E84)

@@ -1,0 +1,9 @@
+Kepler E84 | December 29 | Selected UART transmit lines
+Two serial requests. Ages refer to the incident, not time since boot.
+No source stimulus or microphone performance inferred.
+
+reply-check.log
+TTS_TX: "I heard running water sounds 5 seconds ago. An alert awaits review. Model confidence was 75 percent."
+
+reply-check-2.log
+TTS_TX: "An alert awaits review. No new incidents since you asked. Last log, running water 17 seconds ago."

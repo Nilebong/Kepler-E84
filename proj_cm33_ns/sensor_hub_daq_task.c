@@ -323,8 +323,7 @@ static void sensor_hub_daq_task(void *pvParameters)
          * to the start. */
         printf("\x1b[7A\x1b[42D");
 
-        /* Toggle user led */
-        Cy_GPIO_Inv(CYBSP_USER_LED1_PORT, CYBSP_USER_LED1_PIN);
+        /* board_io owns LED1, including the silent-watch override. */
 
         /* Wait for UART traffic to stop */
         while(!(Cy_SCB_UART_IsTxComplete(CYBSP_DEBUG_UART_HW))) {};

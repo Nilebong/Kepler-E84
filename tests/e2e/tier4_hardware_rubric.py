@@ -2,15 +2,18 @@
 
 Checks:
 - T4.1: ModusToolbox 3.9 'make -j4 program' (strictly --hardware + --flash only)
-- T4.2: COM14 @ 115200 telemetry, sensor sanity, CM33 < 35% & CM55 < 20% CPU budget, zero faults
-- T4.3: Non-resetting SWD openocd framebuffer capture (work_fb/tile_fb + orb_fb @ 0x2631C120) -> PNG
+- T4.2: COM14 @ 115200 telemetry, sensor sanity, CM33 <= 30% & CM55 < 20% CPU budget,
+        zero faults, non-weaponized telemetry & optional containment/flashlight validation
+- T4.3: Non-resetting SWD openocd framebuffer capture (work_fb/tile_fb + orb_fb @ 0x2631C140) -> PNG
 - T4.4: Automated Visual Rubric Packager (screens/, contact_sheet_4x3.png, zoom_crops/,
         rubric_manifest.json, RUBRIC_REVIEW_TEMPLATE.md)
+- T4.5: Non-weaponized Bio-Coolant / Plasma Containment terminology check across UI & firmware
 """
 
 from __future__ import annotations
 
 import json
+import re
 import statistics
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -31,9 +34,21 @@ from e2e_common import (
     read_serial_lines,
     rgb565_bytes_to_rgb888,
     run_mtb_make,
+    strip_c_comments,
     write_png,
     zoom_crops,
 )
+
+RE_WEAPONIZED_TELEM = re.compile(
+    r"\b(?:armed|weapon|firearm|gun|ammo|munition|combat)\b",
+    re.IGNORECASE,
+)
+RE_FORBIDDEN_UI_TERMS = re.compile(
+    r"\b(?:armed|weapon|firearm|gun|ammo|munition|combat|tactical|threat)\b",
+    re.IGNORECASE,
+)
+VALID_WARN_LEVELS = {"NOMINAL", "CAUTION", "CRITICAL", "0", "1", "2"}
+VALID_FL_MODES = {"OFF", "LOW", "MED", "HIGH", "STROBE", "0", "1", "2", "3", "4"}
 
 RUBRIC_CATEGORIES = [
     {"id": "graph_design", "name": "Graph Design & Readability", "weight": 0.25, "min_score": 8.0},
@@ -46,7 +61,8 @@ RUBRIC_CATEGORIES = [
 
 def evaluate_telemetry_gate(lines: Iterable[str]) -> CheckResult:
     """Evaluate COM14 serial log against Kepler-E84 compute, sensor, and fault acceptance gates."""
-    parsed = parse_telemetry_log(lines)
+    raw_lines = [ln for ln in lines]
+    parsed = parse_telemetry_log(raw_lines)
     samples = parsed["telem_samples"]
     m33 = parsed["m33_pcts"]
     m55 = parsed["m55_pcts"]
@@ -58,14 +74,23 @@ def evaluate_telemetry_gate(lines: Iterable[str]) -> CheckResult:
         failures.append(f"faults detected ({len(faults)}): {faults[0]}")
     if boots > 1:
         failures.append(f"unexpected reboots detected (boot_count={boots} > 1)")
+
+    for ln in raw_lines:
+        mw = RE_WEAPONIZED_TELEM.search(ln)
+        if mw:
+            failures.append(f"weaponized telemetry term '{mw.group(0)}' emitted: {ln.strip()[:80]}")
+            break
+
+    cont_seen = 0
+    fl_seen = 0
     if len(samples) < 3:
         failures.append(f"insufficient telemetry samples ({len(samples)} < 3)")
     else:
         med_m33 = float(statistics.median(m33))
         med_m55 = float(statistics.median(m55))
         max_m55 = max(m55)
-        if med_m33 >= 35.0:
-            failures.append(f"CM33 median load {med_m33:.1f}% >= 35.0% budget")
+        if med_m33 > 30.0:
+            failures.append(f"CM33 median load {med_m33:.1f}% > 30.0% budget")
         if med_m55 >= 20.0 or max_m55 >= 20:
             failures.append(f"CM55 load median={med_m55:.1f}%, max={max_m55}% >= 20% budget")
 
@@ -79,6 +104,22 @@ def evaluate_telemetry_gate(lines: Iterable[str]) -> CheckResult:
             if not (0.2 <= s["accel_g"] <= 4.0):
                 failures.append(f"sample {idx} accel_g={s['accel_g']} out of [0.2, 4.0]")
                 break
+            if "warn_level" in s or "risk_pct" in s or "servo_deg" in s:
+                cont_seen += 1
+                if "warn_level" in s and s["warn_level"].upper() not in VALID_WARN_LEVELS:
+                    failures.append(f"sample {idx} invalid WARN={s['warn_level']}")
+                    break
+                if "risk_pct" in s and not (0 <= s["risk_pct"] <= 100):
+                    failures.append(f"sample {idx} risk_pct={s['risk_pct']} out of [0, 100]")
+                    break
+                if "servo_deg" in s and not (0 <= s["servo_deg"] <= 180):
+                    failures.append(f"sample {idx} servo_deg={s['servo_deg']} out of [0, 180]")
+                    break
+            if "fl_mode" in s:
+                fl_seen += 1
+                if s["fl_mode"].upper() not in VALID_FL_MODES:
+                    failures.append(f"sample {idx} invalid FL={s['fl_mode']}")
+                    break
 
     metrics = {
         "sample_count": len(samples),
@@ -86,6 +127,8 @@ def evaluate_telemetry_gate(lines: Iterable[str]) -> CheckResult:
         "m55_median": round(float(statistics.median(m55)), 2) if m55 else None,
         "fault_count": len(faults),
         "boot_count": boots,
+        "containment_telem_samples": cont_seen,
+        "flashlight_telem_samples": fl_seen,
     }
     if failures:
         return CheckResult("Tier 4", "T4.2", "COM14 Telemetry & Compute Gate", "FAIL", "; ".join(failures[:4]), metrics)
@@ -94,8 +137,77 @@ def evaluate_telemetry_gate(lines: Iterable[str]) -> CheckResult:
         "T4.2",
         "COM14 Telemetry & Compute Gate",
         "PASS",
-        f"{len(samples)} samples: CM33 median={metrics['m33_median']}% (<35%), CM55 median={metrics['m55_median']}% (<20%), 0 faults",
+        f"{len(samples)} samples: CM33 median={metrics['m33_median']}% (<=30%), CM55 median={metrics['m55_median']}% (<20%), 0 faults",
         metrics,
+    )
+
+
+def check_t4_5_non_weaponized_terminology(repo_root: Path = REPO_ROOT) -> CheckResult:
+    """Verify non-weaponized Bio-Coolant / Plasma Containment UI & firmware terminology."""
+    violations: list[str] = []
+    hud_h = repo_root / "common_ui" / "hud_render.h"
+    orb_h = repo_root / "common_ui" / "orb_render.h"
+
+    if not hud_h.exists() or not orb_h.exists():
+        return CheckResult(
+            "Tier 4",
+            "T4.5",
+            "Non-Weaponized Containment Terminology",
+            "FAIL",
+            "Missing common_ui/hud_render.h or common_ui/orb_render.h",
+        )
+
+    hud_txt = hud_h.read_text(encoding="utf-8", errors="ignore")
+    for required_tok in ("CONTAINMENT", "CELL", "SCR_FLASHLIGHT"):
+        if required_tok not in hud_txt:
+            violations.append(f"common_ui/hud_render.h missing containment/flashlight token '{required_tok}'")
+
+    for hdr in (hud_h, orb_h):
+        clean = strip_c_comments(hdr.read_text(encoding="utf-8", errors="ignore"))
+        for m in RE_FORBIDDEN_UI_TERMS.finditer(clean):
+            ln = clean[: m.start()].count("\n") + 1
+            violations.append(f"{hdr.relative_to(repo_root)}:{ln} forbidden term '{m.group(0)}'")
+
+    excluded_parts = {"build", "deps", "libs", "espeak"}
+    re_c_str = re.compile(r'"(?:\\.|[^"\\])*"')
+    for sub in ("proj_cm33_ns", "proj_cm55"):
+        base = repo_root / sub
+        if not base.exists():
+            continue
+        for fp in sorted(base.rglob("*")):
+            if not fp.is_file() or fp.suffix.lower() not in (".c", ".h"):
+                continue
+            if set(fp.relative_to(base).parts) & excluded_parts:
+                continue
+            if re.search(r"u55.*model|model_data|Kepler_assitant", fp.name, re.IGNORECASE):
+                continue
+            clean = strip_c_comments(fp.read_text(encoding="utf-8", errors="ignore"))
+            rel = str(fp.relative_to(repo_root))
+            for sm in re_c_str.finditer(clean):
+                lit = sm.group(0)
+                if lit == '"ThreatReport"':
+                    continue
+                fm = RE_FORBIDDEN_UI_TERMS.search(lit)
+                if fm:
+                    ln = clean[: sm.start()].count("\n") + 1
+                    violations.append(f"{rel}:{ln} forbidden UI/TTS string term '{fm.group(0)}' in {lit[:48]}")
+
+    if violations:
+        return CheckResult(
+            "Tier 4",
+            "T4.5",
+            "Non-Weaponized Containment Terminology",
+            "FAIL",
+            "; ".join(violations[:5]),
+            {"violation_count": len(violations)},
+        )
+    return CheckResult(
+        "Tier 4",
+        "T4.5",
+        "Non-Weaponized Containment Terminology",
+        "PASS",
+        "Verified zero weaponized/combat terminology across common_ui/, proj_cm33_ns/, and proj_cm55/ strings",
+        {"violation_count": 0},
     )
 
 
@@ -290,6 +402,7 @@ def run_tier4(
                     "No --capture-dir provided for offline rubric packaging",
                 )
             )
+        results.append(check_t4_5_non_weaponized_terminology(repo_root))
         return results
 
     # --hardware mode
@@ -344,4 +457,5 @@ def run_tier4(
     # T4.4 Rubric Packager
     pkg_res, _ = package_rubric_artifacts(hw_cap_dir, endian=endian, objective_results=objective_results)
     results.append(pkg_res)
+    results.append(check_t4_5_non_weaponized_terminology(repo_root))
     return results

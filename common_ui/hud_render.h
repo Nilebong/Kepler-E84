@@ -5,6 +5,9 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <string.h>
+#include "../proj_cm33_ns/kepler_home.h"
+#include "kepler_tuning.h"
+#include "kepler_radio.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,7 +19,10 @@ extern "C" {
 #define ORB_W       88
 #define ORB_H       84
 
-typedef enum { SCR_MAIN = 0, SCR_SENSORS = 1, SCR_DETAIL = 2, SCR_SETTINGS = 3 } hud_screen_t;
+typedef enum {
+    SCR_MAIN = 0, SCR_SENSORS = 1, SCR_DETAIL = 2, SCR_SETTINGS = 3, SCR_FLASHLIGHT = 4,
+    SCR_LAMP = 5, SCR_LOG = 6, SCR_WARNING = 7, SCR_CPU = 8, SCR_TUNE = 9, SCR_RADIO = 10
+} hud_screen_t;
 typedef enum {
     SENS_RADAR = 0, SENS_IMU = 1, SENS_ENV = 2,
     SENS_MAG = 3, SENS_MIC = 4, SENS_WIFI = 5, SENS_BLE = 6
@@ -36,8 +42,15 @@ typedef struct {
     uint16_t danger;
 } hud_theme_t;
 
-typedef struct { char ssid[20]; int16_t rssi; } wifi_ap_info_t;
+typedef struct { char ssid[20]; int16_t rssi; uint8_t mac[6]; } wifi_ap_info_t;
 typedef struct { char name[20]; int16_t rssi; float dist_m; } ble_dev_info_t;
+
+typedef struct {
+    const char *tag;
+    uint32_t time;
+    uint16_t hits;
+    uint8_t peak;
+} hud_log_row_t;
 
 typedef struct {
     float ax, ay, az, gx, gy, gz, accel_g;
@@ -66,9 +79,11 @@ typedef struct {
     uint16_t last_z1, last_rx, last_ry;
     hud_screen_t screen;
     hud_sensor_id_t detail_id;
+    uint8_t sensor_menu_sel; /* 0..6 highlighted card in SCR_SENSORS */
 
     bool muted, imu_ok, radar_chip_ok, radar_stream_ok, mag_ok, amp_ok;
     bool wifi_init_ok, ble_init_ok;
+    bool climate_valid, pressure_valid;
     int16_t wifi_best_rssi, ble_best_rssi;
     float ble_best_dist_m;
     uint8_t wifi_ap_count, ble_dev_count;
@@ -88,7 +103,7 @@ typedef struct {
     float path_dist_m;
     float path_yaw_deg;
     uint8_t settings_tab;  /* 0 = SYS/AI, 1 = SENS/RF */
-    uint8_t layout_id;     /* 0 = CYBER, 1 = COMPACT, 2 = TACTICAL */
+    uint8_t layout_id;     /* 0 = CYBER, 1 = COMPACT, 2 = CONTAINMENT */
     uint8_t anom_score;
     uint8_t anom_thresh;
     uint8_t log_used_pct;
@@ -96,6 +111,41 @@ typedef struct {
     bool screen_off;
     bool anom_en, va_en, tactile_en;
     bool en_radar, en_imu, en_env, en_mag, en_mic, en_wifi, en_ble, en_log;
+
+    /* Frozen M2/M4 Sci-Fi Containment, Flashlight & Return-Home extensions */
+    uint8_t flashlight_mode;      /* 0=OFF, 1=LOW, 2=MED, 3=HIGH, 4=STROBE */
+    uint8_t warn_level;           /* 0=NOMINAL, 1=CAUTION, 2=CRITICAL */
+    uint8_t containment_risk_pct; /* 0..100 */
+    bool    warn_ack_active;      /* true during 15 s ACK cooldown */
+    uint8_t cell_status[3];       /* 0=NOMINAL, 1=CAUTION, 2=CRITICAL for CELL-1..3 */
+    uint8_t servo_deg;            /* 0..180 current servo angle */
+    float   home_dist_m;
+    float   home_bearing_deg;
+    bool    home_pose_valid;
+
+    /* Codex watch-log and voice-state extensions */
+    uint8_t incident_count;
+    uint32_t incident_total;
+    uint8_t log_page;
+    uint8_t log_selected;
+    uint8_t log_tab;       /* 0=WARN, 1=VOICE, 2=SYS, 3=SENS */
+    uint8_t log_used_s, log_used_w, log_used_v, log_used_y;
+    uint32_t log_revision;
+    bool voice_listening;
+    uint16_t warn_hits_3s;
+    uint8_t warn_score_val;
+    uint8_t ml_class;
+    uint8_t ml_conf_pct;
+    uint8_t ac_p[4];
+    uint8_t ac_whits_3s, ac_dhits_3s;
+    char warn_title[28];
+    hud_log_row_t log_rows[5];
+    kt_settings_t tuning;
+    kh_ap_t picker[3];
+    kh_home_t radio;
+    int16_t radio_turn;
+    bool radio_heading;
+    uint32_t panel_revision;
 } hud_state_t;
 
 typedef struct {
@@ -120,11 +170,24 @@ typedef struct {
     uint8_t prev_m55;
     uint8_t prev_vol_pct;
     uint8_t prev_sens_mask;
+    uint8_t prev_sensor_sel;
+    uint8_t prev_flashlight_mode;
+    uint8_t prev_warn_level;
+    uint8_t prev_risk_pct;
+    uint8_t prev_cell_mask;
     bool prev_muted;
+    bool prev_warn_ack;
     bool prev_radar_ok;
     bool prev_toast_active;
     uint32_t prev_uptime_sec;
     uint32_t prev_orb_ack_seq;
+    uint32_t prev_panel;
+    uint32_t prev_log_total;
+    uint32_t prev_revision;
+    uint8_t prev_page;
+    uint8_t prev_selected;
+    uint8_t prev_log_tab;
+    bool prev_listening;
     uint32_t tick_div;
     char prev_toast_msg[28];
 } hud_render_cache_t;
@@ -136,12 +199,12 @@ static const hud_theme_t HUD_THEMES[3] = {
         0x1322U, 0x0A41U, 0xE7FCU, 0x4C89U, 0xFFE0U, 0xF800U
     },
     {
-        /* 1: Neon Cyan/Magenta */
-        0x0825U, 0x0000U, 0x07FFU, 0xF81FU, 0x7FFFU,
-        0x1148U, 0x0946U, 0xFFFFU, 0x6B6DU, 0xF81FU, 0xF800U
+        /* 1: Ultraviolet */
+        0x1005U, 0x0803U, 0xB51FU, 0xD63FU, 0x99BFU,
+        0x582FU, 0x2809U, 0xF7BFU, 0xBCD9U, 0xFEA0U, 0xF800U
     },
     {
-        /* 2: Tactical Amber */
+        /* 2: Containment Amber */
         0x1040U, 0x0000U, 0xFD20U, 0xFFE0U, 0xFF00U,
         0x4100U, 0x2100U, 0xFFF8U, 0x9CD3U, 0xFFE0U, 0xF800U
     }
@@ -166,6 +229,11 @@ static hud_render_cache_t hud_render_cache;
 static inline void hud_render_init_theme(uint8_t theme_id)
 {
     hud_active_theme_id = (uint8_t)(theme_id % 3U);
+}
+
+static inline const char *hud_theme_name(uint8_t id)
+{
+    return id == 1U ? "VIOLET" : id == 2U ? "AMBER" : "MATRIX";
 }
 
 static inline const hud_theme_t *hud_get_theme(uint8_t theme_id)
@@ -378,106 +446,94 @@ static inline void hud_fb_copy_rect(const uint16_t *src, uint16_t *dst, uint16_t
 }
 
 /* =========================================================================
- * 16-SEGMENT VECTOR FONT (PURE FRAMEBUFFER)
+ * Field terminal font. One five-bit row per byte, 6 px pitch including
+ * the gutter. A single pixel write per lit dot at native TFT resolution.
  * ========================================================================= */
-#define HUD_SEG_T   (1U << 0)
-#define HUD_SEG_ML  (1U << 1)
-#define HUD_SEG_MR  (1U << 2)
-#define HUD_SEG_B   (1U << 3)
-#define HUD_SEG_TL  (1U << 4)
-#define HUD_SEG_BL  (1U << 5)
-#define HUD_SEG_TR  (1U << 6)
-#define HUD_SEG_BR  (1U << 7)
-#define HUD_SEG_TC  (1U << 8)
-#define HUD_SEG_BC  (1U << 9)
-#define HUD_SEG_DTL (1U << 10)
-#define HUD_SEG_DTR (1U << 11)
-#define HUD_SEG_DBL (1U << 12)
-#define HUD_SEG_DBR (1U << 13)
-#define HUD_SEG_SL  (1U << 14)
-
-static inline uint16_t hud_char_mask(char ch)
-{
-    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
-    switch (ch) {
-        case '0': return HUD_SEG_T|HUD_SEG_B|HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_TR|HUD_SEG_BR|HUD_SEG_SL;
-        case '1': return HUD_SEG_TC|HUD_SEG_BC|HUD_SEG_B;
-        case '2': return HUD_SEG_T|HUD_SEG_TR|HUD_SEG_ML|HUD_SEG_MR|HUD_SEG_BL|HUD_SEG_B;
-        case '3': return HUD_SEG_T|HUD_SEG_TR|HUD_SEG_ML|HUD_SEG_MR|HUD_SEG_BR|HUD_SEG_B;
-        case '4': return HUD_SEG_TL|HUD_SEG_ML|HUD_SEG_MR|HUD_SEG_TR|HUD_SEG_BR;
-        case '5': return HUD_SEG_T|HUD_SEG_TL|HUD_SEG_ML|HUD_SEG_MR|HUD_SEG_BR|HUD_SEG_B;
-        case '6': return HUD_SEG_T|HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_ML|HUD_SEG_MR|HUD_SEG_BR|HUD_SEG_B;
-        case '7': return HUD_SEG_T|HUD_SEG_TR|HUD_SEG_BR;
-        case '8': return HUD_SEG_T|HUD_SEG_B|HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_TR|HUD_SEG_BR|HUD_SEG_ML|HUD_SEG_MR;
-        case '9': return HUD_SEG_T|HUD_SEG_TL|HUD_SEG_TR|HUD_SEG_ML|HUD_SEG_MR|HUD_SEG_BR|HUD_SEG_B;
-        case 'A': return HUD_SEG_T|HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_TR|HUD_SEG_BR|HUD_SEG_ML|HUD_SEG_MR;
-        case 'B': return HUD_SEG_T|HUD_SEG_B|HUD_SEG_TC|HUD_SEG_BC|HUD_SEG_TR|HUD_SEG_BR|HUD_SEG_MR;
-        case 'C': return HUD_SEG_T|HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_B;
-        case 'D': return HUD_SEG_T|HUD_SEG_B|HUD_SEG_TC|HUD_SEG_BC|HUD_SEG_TR|HUD_SEG_BR;
-        case 'E': return HUD_SEG_T|HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_ML|HUD_SEG_B;
-        case 'F': return HUD_SEG_T|HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_ML;
-        case 'G': return HUD_SEG_T|HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_B|HUD_SEG_BR|HUD_SEG_MR;
-        case 'H': return HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_TR|HUD_SEG_BR|HUD_SEG_ML|HUD_SEG_MR;
-        case 'I': return HUD_SEG_T|HUD_SEG_B|HUD_SEG_TC|HUD_SEG_BC;
-        case 'J': return HUD_SEG_TR|HUD_SEG_BR|HUD_SEG_B|HUD_SEG_BL;
-        case 'K': return HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_ML|HUD_SEG_DTR|HUD_SEG_DBR;
-        case 'L': return HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_B;
-        case 'M': return HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_TR|HUD_SEG_BR|HUD_SEG_DTL|HUD_SEG_DTR;
-        case 'N': return HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_TR|HUD_SEG_BR|HUD_SEG_DTL|HUD_SEG_DBR;
-        case 'O': return HUD_SEG_T|HUD_SEG_B|HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_TR|HUD_SEG_BR;
-        case 'P': return HUD_SEG_T|HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_TR|HUD_SEG_ML|HUD_SEG_MR;
-        case 'Q': return HUD_SEG_T|HUD_SEG_B|HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_TR|HUD_SEG_BR|HUD_SEG_DBR;
-        case 'R': return HUD_SEG_T|HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_TR|HUD_SEG_ML|HUD_SEG_MR|HUD_SEG_DBR;
-        case 'S': return HUD_SEG_T|HUD_SEG_TL|HUD_SEG_ML|HUD_SEG_MR|HUD_SEG_BR|HUD_SEG_B;
-        case 'T': return HUD_SEG_T|HUD_SEG_TC|HUD_SEG_BC;
-        case 'U': return HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_B|HUD_SEG_TR|HUD_SEG_BR;
-        case 'V': return HUD_SEG_TL|HUD_SEG_TR|HUD_SEG_BL|HUD_SEG_SL;
-        case 'W': return HUD_SEG_TL|HUD_SEG_BL|HUD_SEG_TR|HUD_SEG_BR|HUD_SEG_DBL|HUD_SEG_DBR;
-        case 'X': return HUD_SEG_DTL|HUD_SEG_DTR|HUD_SEG_DBL|HUD_SEG_DBR;
-        case 'Y': return HUD_SEG_DTL|HUD_SEG_DTR|HUD_SEG_BC;
-        case 'Z': return HUD_SEG_T|HUD_SEG_B|HUD_SEG_SL;
-        case '-': return HUD_SEG_ML|HUD_SEG_MR;
-        case '+': return HUD_SEG_ML|HUD_SEG_MR|HUD_SEG_TC|HUD_SEG_BC;
-        case '>': return HUD_SEG_DTL|HUD_SEG_DBL;
-        case '<': return HUD_SEG_DTR|HUD_SEG_DBR;
-        case '/': return HUD_SEG_SL;
-        case '%': return HUD_SEG_SL;
-        default:  return 0U;
-    }
-}
-
 static inline void hud_fb_vec_char(uint16_t *fb, int x, int y, char ch, int sc, uint16_t fg)
 {
-    int w = 4 * sc, h = 6 * sc, mx = x + w / 2, my = y + h / 2;
-    if (ch == ':') {
-        hud_fb_fill(fb, mx, y + sc, sc, sc, fg);
-        hud_fb_fill(fb, mx, y + h - 2 * sc, sc, sc, fg);
-        return;
+    static const uint8_t rows[][7] = {
+        {0},                     /* space */
+        {4,4,4,4,4,0,4},         /* ! */
+        {10,10,10,0,0,0,0},      /* " */
+        {10,10,31,10,31,10,10},  /* # */
+        {4,15,20,14,5,30,4},
+        {24,25,2,4,8,19,3},      /* % */
+        {12,18,20,8,21,18,13},
+        {4,4,8,0,0,0,0},
+        {2,4,8,8,8,4,2},
+        {8,4,2,2,2,4,8},
+        {0,4,21,14,21,4,0},
+        {0,4,4,31,4,4,0},
+        {0,0,0,0,0,4,8},
+        {0,0,0,31,0,0,0},
+        {0,0,0,0,0,6,6},
+        {1,1,2,4,8,16,16},       /* / */
+        {14,17,19,21,25,17,14},  /* 0 */
+        {4,12,4,4,4,4,14},
+        {30,1,1,14,16,16,31},
+        {30,1,1,14,1,1,30},
+        {2,6,10,18,31,2,2},
+        {31,16,16,30,1,1,30},
+        {14,16,16,30,17,17,14},
+        {31,1,2,4,8,8,8},
+        {14,17,17,14,17,17,14},
+        {14,17,17,15,1,1,14},
+        {0,4,4,0,4,4,0},         /* : */
+        {0,4,4,0,4,4,8},
+        {1,2,4,8,4,2,1},
+        {0,0,31,0,31,0,0},
+        {16,8,4,2,4,8,16},
+        {14,17,1,2,4,0,4},
+        {14,17,23,21,23,16,15},
+        {14,17,17,31,17,17,17},  /* A */
+        {30,17,17,30,17,17,30},
+        {15,16,16,16,16,16,15},
+        {30,17,17,17,17,17,30},
+        {31,16,16,30,16,16,31},
+        {31,16,16,30,16,16,16},
+        {15,16,16,23,17,17,15},
+        {17,17,17,31,17,17,17},
+        {14,4,4,4,4,4,14},
+        {7,2,2,2,2,18,12},
+        {17,18,20,24,20,18,17},
+        {16,16,16,16,16,16,31},
+        {17,27,21,21,17,17,17},
+        {17,25,21,19,17,17,17},
+        {14,17,17,17,17,17,14},
+        {30,17,17,30,16,16,16},
+        {14,17,17,17,21,18,13},
+        {30,17,17,30,20,18,17},
+        {15,16,16,14,1,1,30},
+        {31,4,4,4,4,4,4},
+        {17,17,17,17,17,17,14},
+        {17,17,17,17,17,10,4},
+        {17,17,17,21,21,21,10},
+        {17,17,10,4,10,17,17},
+        {17,17,10,4,4,4,4},
+        {31,1,2,4,8,16,31},      /* Z */
+        {14,8,8,8,8,8,14},
+        {16,16,8,4,2,1,1},
+        {14,2,2,2,2,2,14},
+        {4,10,17,0,0,0,0},
+        {0,0,0,0,0,0,31},
+        {8,4,0,0,0,0,0},
+        {2,4,4,8,4,4,2},         /* { */
+        {4,4,4,4,4,4,4},
+        {8,4,4,2,4,4,8},
+        {0,0,9,21,18,0,0}
+    };
+    unsigned code = (unsigned char)ch;
+    if (code < ' ' || code > '~') code = '?';
+    if (code >= 'a' && code <= 'z') code -= 'a' - 'A';
+    if (code >= '{') code -= 26U;
+    const uint8_t *glyph = rows[code - ' '];
+    for (int dy = 0; dy < 7; ++dy) {
+        for (int dx = 0; dx < 5; ++dx) {
+            if (!(glyph[dy] & (16U >> dx))) continue;
+            if (sc == 1) hud_fb_px(fb, x + dx, y + dy, fg);
+            else hud_fb_fill(fb, x + dx * sc, y + dy * sc, sc, sc, fg);
+        }
     }
-    if (ch == '.') {
-        hud_fb_fill(fb, mx, y + h - sc, sc, sc, fg);
-        return;
-    }
-    if (ch == '%') {
-        hud_fb_fill(fb, x, y, sc, sc, fg);
-        hud_fb_fill(fb, x + w - sc, y + h - sc, sc, sc, fg);
-    }
-    uint16_t m = hud_char_mask(ch);
-    if (m & HUD_SEG_T)   hud_fb_line(fb, x, y, x + w, y, fg);
-    if (m & HUD_SEG_ML)  hud_fb_line(fb, x, my, mx, my, fg);
-    if (m & HUD_SEG_MR)  hud_fb_line(fb, mx, my, x + w, my, fg);
-    if (m & HUD_SEG_B)   hud_fb_line(fb, x, y + h, x + w, y + h, fg);
-    if (m & HUD_SEG_TL)  hud_fb_line(fb, x, y, x, my, fg);
-    if (m & HUD_SEG_BL)  hud_fb_line(fb, x, my, x, y + h, fg);
-    if (m & HUD_SEG_TR)  hud_fb_line(fb, x + w, y, x + w, my, fg);
-    if (m & HUD_SEG_BR)  hud_fb_line(fb, x + w, my, x + w, y + h, fg);
-    if (m & HUD_SEG_TC)  hud_fb_line(fb, mx, y, mx, my, fg);
-    if (m & HUD_SEG_BC)  hud_fb_line(fb, mx, my, mx, y + h, fg);
-    if (m & HUD_SEG_DTL) hud_fb_line(fb, x, y, mx, my, fg);
-    if (m & HUD_SEG_DTR) hud_fb_line(fb, x + w, y, mx, my, fg);
-    if (m & HUD_SEG_DBL) hud_fb_line(fb, x, y + h, mx, my, fg);
-    if (m & HUD_SEG_DBR) hud_fb_line(fb, x + w, y + h, mx, my, fg);
-    if (m & HUD_SEG_SL)  hud_fb_line(fb, x, y + h, x + w, y, fg);
 }
 
 static inline void hud_fb_text(uint16_t *fb, int x, int y, const char *s, int sc, uint16_t fg)
@@ -559,6 +615,56 @@ static inline uint16_t hud_rgb565_scale_pct(uint16_t col, uint8_t pct)
     return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
+/* Compact silhouettes shared by the channel selector and instrument list.
+ * Index 0..6 follows hud_sensor_id_t. 7 is the route shortcut. */
+static inline void hud_instrument_icon(uint16_t *fb, int x, int y, unsigned id, uint16_t ink)
+{
+    static const uint16_t masks[][13] = {
+        {0x1f0,0x60c,0x802,0x894,0x1129,0x1241,0x12e9,0x1249,0x1129,0x894,0x802,0x60c,0x1f0},
+        {0x40,0x1f0,0x248,0x444,0x842,0x1445,0x1fff,0x1445,0x842,0x444,0x248,0x1f0,0x40},
+        {0xe0,0x110,0x110,0x150,0x150,0x150,0x150,0x248,0x2e8,0x2e8,0x248,0x110,0xe0},
+        {0x1f0,0x60c,0x802,0x81c,0x1071,0x10f1,0x11b1,0x11e1,0x11c1,0xe04,0x802,0x60c,0x1f0},
+        {0xe0,0x110,0x110,0x110,0x110,0x514,0x514,0x4e4,0x208,0x1f0,0x40,0x40,0x1f0},
+        {0,0x3f8,0xc06,0x1001,0x1f0,0x60c,0x802,0xe0,0x110,0x208,0,0x40,0xe0},
+        {0x40,0x60,0x50,0x248,0x150,0xe0,0x40,0xe0,0x150,0x248,0x50,0x60,0x40},
+        {0x1c00,0x1400,0x1dff,0x001,0x001,0x001,0x7ff,0x400,0x400,0x400,0x7f7,0x005,0x007}
+    };
+    if (id >= sizeof(masks) / sizeof(masks[0])) return;
+    for (int j = 0; j < 13; ++j)
+        for (int i = 0; i < 13; ++i)
+            if (masks[id][j] & (4096U >> i)) hud_fb_px(fb, x + i, y + j, ink);
+}
+
+static inline int hud_signal_bars(int dbm)
+{
+    if (dbm >= 0 || dbm <= -100) return 0;
+    return dbm >= -55 ? 4 : dbm >= -67 ? 3 : dbm >= -80 ? 2 : 1;
+}
+
+static inline bool hud_float_is_finite(float x)
+{
+    uint32_t bits = 0U;
+    memcpy(&bits, &x, sizeof(bits));
+    return (bits & 0x7F800000U) != 0x7F800000U;
+}
+
+static inline int hud_graph_y_px(float val, float lo, float inv_rng_norm, int gy0, int gh)
+{
+    if (!hud_float_is_finite(val) || !hud_float_is_finite(lo) || !hud_float_is_finite(inv_rng_norm)) {
+        return gy0 + gh;
+    }
+    float norm = (val - lo) * inv_rng_norm;
+    if (!(norm >= 0.0f)) {
+        norm = 0.0f;
+    } else if (norm > 1.0f) {
+        norm = 1.0f;
+    }
+    int py = gy0 + gh - (int)(norm * (float)gh);
+    if (py < gy0) py = gy0;
+    if (py > gy0 + gh) py = gy0 + gh;
+    return py;
+}
+
 static inline void hud_fb_draw_auto_graph(uint16_t *fb, int x, int y, int w, int h,
                                           const float *t0, const float *t1, const float *t2,
                                           float min_span, const char *title, const char *leg,
@@ -606,6 +712,9 @@ static inline void hud_fb_draw_auto_graph(uint16_t *fb, int x, int y, int w, int
         if (!trs[k]) continue;
         for (int i = 0; i < HIST_LEN; i++) {
             float v = trs[k][i];
+            if (!hud_float_is_finite(v)) continue;
+            if (v < -1e6f) v = -1e6f;
+            if (v > 1e6f) v = 1e6f;
             if (v < vmin) vmin = v;
             if (v > vmax) vmax = v;
         }
@@ -657,7 +766,7 @@ static inline void hud_fb_draw_auto_graph(uint16_t *fb, int x, int y, int w, int
         }
     }
 
-    float inv_rng = (float)gh / rng;
+    float inv_rng_norm = 1.0f / rng;
 
     /* Smooth continuous per-row gradient fill under single-trace plots only
        (multi-trace plots omit solid fill so secondary lines stay crystal clear) */
@@ -666,12 +775,8 @@ static inline void hud_fb_draw_auto_graph(uint16_t *fb, int x, int y, int w, int
         for (int i = 0; i < HIST_LEN - 1; i++) {
             int px0 = gx0 + (i * gw) / (HIST_LEN - 1);
             int px1 = gx0 + ((i + 1) * gw) / (HIST_LEN - 1);
-            int py0 = gy_bot - (int)((t0[i] - lo) * inv_rng);
-            int py1 = gy_bot - (int)((t0[i + 1] - lo) * inv_rng);
-            if (py0 < gy0) py0 = gy0;
-            if (py0 > gy_bot) py0 = gy_bot;
-            if (py1 < gy0) py1 = gy0;
-            if (py1 > gy_bot) py1 = gy_bot;
+            int py0 = hud_graph_y_px(t0[i], lo, inv_rng_norm, gy0, gh);
+            int py1 = hud_graph_y_px(t0[i + 1], lo, inv_rng_norm, gy0, gh);
             int seg_w = px1 - px0;
             if (seg_w < 1) seg_w = 1;
             for (int px = px0; px < px1; px++) {
@@ -693,12 +798,8 @@ static inline void hud_fb_draw_auto_graph(uint16_t *fb, int x, int y, int w, int
         for (int i = 0; i < HIST_LEN - 1; i++) {
             int px0 = gx0 + (i * gw) / (HIST_LEN - 1);
             int px1 = gx0 + ((i + 1) * gw) / (HIST_LEN - 1);
-            int py0 = gy0 + gh - (int)((trs[k][i] - lo) * inv_rng);
-            int py1 = gy0 + gh - (int)((trs[k][i + 1] - lo) * inv_rng);
-            if (py0 < gy0) py0 = gy0;
-            if (py0 > gy0 + gh) py0 = gy0 + gh;
-            if (py1 < gy0) py1 = gy0;
-            if (py1 > gy0 + gh) py1 = gy0 + gh;
+            int py0 = hud_graph_y_px(trs[k][i], lo, inv_rng_norm, gy0, gh);
+            int py1 = hud_graph_y_px(trs[k][i + 1], lo, inv_rng_norm, gy0, gh);
             hud_fb_line(fb, px0, py0, px1, py1, cols[k]);
             last_x = px1;
             last_y = py1;
@@ -732,6 +833,8 @@ static inline void hud_fb_arc_gauge(uint16_t *fb, int cx, int cy, int r, int pct
 /* =========================================================================
  * STATIC CHROME RENDERER (INTO static_fb, ZERO SPI CALLS)
  * ========================================================================= */
+#include "kepler_panels.h"
+
 static inline void hud_render_chrome(uint16_t *static_fb, uint8_t screen, uint8_t theme_id, uint8_t detail_id)
 {
     if (!static_fb) return;
@@ -741,65 +844,72 @@ static inline void hud_render_chrome(uint16_t *static_fb, uint8_t screen, uint8_
     hud_fb_fill(static_fb, 0, 0, (int)HUD_W, (int)HUD_H, t->bg);
 
     if (screen == SCR_MAIN) {
-        /* Open header bar: subtle bottom accent line + corner ticks */
-        hud_fb_fill(static_fb, 4, 19, 66, 1, t->primary);
-        for (int b = 0; b < 3; b++) {
-            hud_fb_fill(static_fb, 73 + b * 6, 6, 3, 11, t->accent);
+        /* Keep button artwork inside the firmware's existing touch regions. */
+        hud_fb_fill(static_fb, 5, 19, 81, 1, t->dim);
+        hud_fb_chamfer(static_fb,92,3,116,17,3,t->dim,t->panel);
+        for (int j = 0; j < 3; ++j) {
+            hud_fb_fill(static_fb,99,7+j*4,2,2,t->primary);
+            hud_fb_fill(static_fb,103,7+j*4,7,1,t->primary);
         }
-        hud_fb_fill(static_fb, 92, 19, 116, 1, t->accent);
-        hud_fb_text(static_fb, 102, 8, "KEPLER CYBER HUD", 1, t->text_hi);
-        hud_fb_cyber_panel(static_fb, 212, 3, 34, 17, 3, t->primary, t->panel, t->accent);
-        hud_fb_text(static_fb, 220, 8, "SET", 1, t->accent);
-        hud_fb_cyber_panel(static_fb, 250, 3, 66, 17, 4, t->accent, t->panel, t->warn);
-        hud_fb_text(static_fb, 266, 8, "THEME", 1, t->warn);
+        hud_fb_fill(static_fb,178,6,1,11,t->dim);
+        hud_fb_chamfer(static_fb,212,3,34,17,3,t->dim,t->panel);
+        hud_fb_text(static_fb,220,8,"SET",1,t->text_hi);
+        hud_fb_chamfer(static_fb,250,3,66,17,3,t->dim,t->panel);
+        for (int j = 0; j < 3; ++j)
+            hud_fb_fill(static_fb,256+j*3,8,2,7,hud_rgb565_scale_pct(t->primary,(uint8_t)(40+j*30)));
+        hud_fb_text(static_fb,270,8,hud_theme_name(theme_id),1,t->text_hi);
 
-        /* Open left column: graph has its own open rails; menu & buttons use light corner brackets */
-        hud_fb_cyber_panel(static_fb, 4, 114, 108, 48, 5, t->accent, t->panel, t->warn);
-        hud_fb_text(static_fb, 12, 127, ">> SENSOR MENU", 1, t->warn);
-        hud_fb_text(static_fb, 22, 143, "07 MODULES", 1, t->primary);
-        hud_fb_cyber_panel(static_fb, 4, 166, 52, 50, 4, t->accent, t->panel, t->primary);
-        hud_fb_text(static_fb, 15, 184, "SCAN", 1, t->primary);
-        hud_fb_fill(static_fb, 15, 198, 30, 3, t->accent);
-        hud_fb_cyber_panel(static_fb, 60, 166, 52, 50, 4, t->warn, t->panel, t->accent);
-        hud_fb_text(static_fb, 74, 178, "PATH", 1, t->warn);
-        hud_fb_text(static_fb, 77, 191, "MAP", 1, t->primary);
-        hud_fb_fill(static_fb, 71, 203, 30, 2, t->accent);
+        hud_fb_chamfer(static_fb,4,114,108,26,4,t->primary,t->primary);
+        hud_fb_text(static_fb,12,120,"SENSORS",2,t->panel);
+        hud_fb_text(static_fb,99,124,">",1,t->panel);
+        for (int i = 0; i < 2; ++i) {
+            int bx = 4 + i * 56;
+            hud_fb_chamfer(static_fb,bx,166,52,50,5,t->dim,hud_rgb565_scale_pct(t->primary,10U));
+            hud_instrument_icon(static_fb,bx+20,176,i ? 7U : 0U,t->primary);
+            hud_fb_text(static_fb,bx+14,197,i ? "PATH" : "SCAN",1,t->text_hi);
+        }
 
-        /* Open center column: floating AI CORE orb + open IMU/ENV ring gauges */
+        /* Open center column: floating AI CORE orb + 3-Cell strip (124..131) + open IMU/ENV ring gauges */
         hud_fb_fill(static_fb, 122, 24, 84, 1, t->dim);
-        hud_fb_text(static_fb, 136, 27, "AI CORE", 1, t->accent);
+        hud_fb_text(static_fb, 129, 27, "KEPLER / E84", 1, t->text_hi);
+        hud_fb_fill(static_fb,123,28,3,5,t->primary);
+        hud_fb_fill(static_fb,200,28,3,5,t->primary);
         hud_fb_fill(static_fb, 118, 132, 42, 1, t->dim);
-        hud_fb_text(static_fb, 128, 137, "IMU", 1, t->accent);
+        hud_fb_text(static_fb, 121, 138, "STABLE", 1, t->accent);
         hud_fb_fill(static_fb, 168, 132, 42, 1, t->dim);
-        hud_fb_text(static_fb, 178, 137, "ENV", 1, t->accent);
+        hud_fb_text(static_fb, 171, 138, "HUM RH", 1, t->accent);
 
         /* Open right column: wave selector, Atmos/RF, CPU Load separated by thin rules */
         hud_fb_fill(static_fb, 218, 100, 96, 1, t->dim);
         hud_fb_fill(static_fb, 218, 150, 96, 1, t->dim);
-        hud_fb_text(static_fb, 224, 155, "CPU LOAD", 1, t->primary);
+        hud_fb_text(static_fb, 221, 154, "CORE LOAD", 1, t->text_hi);
+        hud_fb_text(static_fb, 300, 154, ">>", 1, t->primary);
     } else if (screen == SCR_SENSORS) {
         hud_fb_cyber_panel(static_fb, 4, 3, 66, 19, 4, t->accent, t->panel, t->warn);
         hud_fb_text(static_fb, 12, 9, "< HOME", 1, t->warn);
         hud_fb_cyber_panel(static_fb, 76, 3, 184, 19, 5, t->primary, t->panel, t->accent);
-        hud_fb_text(static_fb, 96, 9, "ONBOARD + RF SENSORS", 1, t->text_hi);
+        hud_fb_text(static_fb, 99, 9, "KEPLER / INSTRUMENTS", 1, t->text_hi);
         hud_fb_cyber_panel(static_fb, 264, 3, 52, 19, 4, t->accent, t->panel, t->warn);
         hud_fb_text(static_fb, 281, 9, "SET", 1, t->accent);
 
         static const char * const names[7] = {
-            "01 60G RADAR", "02 BMI270 IMU", "03 ENV ATMOS",
-            "04 BMM350 MAG", "05 PDM AUDIO", "06 WIFI CYW", "07 BLE CYW"
+            "60 GHZ RADAR", "INERTIAL / IMU", "ENVIRONMENT",
+            "MAGNETOMETER", "STEREO AUDIO", "WI-FI SCANNER", "BLUETOOTH LE"
         };
         for (int i = 0; i < 7; i++) {
             int bx = (i < 4) ? 8 : 164;
             int by = 30 + (i % 4) * 48;
-            hud_fb_cyber_panel(static_fb, bx, by, 148, 42, 4, t->primary, t->panel, t->accent);
-            hud_fb_text(static_fb, bx + 8, by + 10, names[i], 1, t->primary);
+            hud_fb_chamfer(static_fb, bx, by, 148, 42, 4, t->dim, t->panel);
+            hud_fb_fill(static_fb,bx+6,by+6,26,30,hud_rgb565_scale_pct(t->primary,14U));
+            hud_instrument_icon(static_fb,bx+12,by+14,(unsigned)i,t->primary);
+            hud_fb_text(static_fb, bx + 39, by + 9, names[i], 1, t->text_hi);
+            hud_fb_text(static_fb, bx + 135, by + 9, ">", 1, t->primary);
         }
         hud_fb_cyber_panel(static_fb, 164, 174, 42, 42, 4, t->accent, t->panel, t->warn);
-        hud_fb_text(static_fb, 181, 191, "-", 1, t->warn);
+        hud_fb_text(static_fb, 179, 188, "-", 2, t->warn);
         hud_fb_cyber_panel(static_fb, 210, 174, 56, 42, 4, t->primary, t->panel, t->accent);
         hud_fb_cyber_panel(static_fb, 270, 174, 42, 42, 4, t->accent, t->panel, t->warn);
-        hud_fb_text(static_fb, 287, 191, "+", 1, t->warn);
+        hud_fb_text(static_fb, 285, 188, "+", 2, t->warn);
     } else if (screen == SCR_DETAIL) {
         hud_fb_cyber_panel(static_fb, 4, 3, 54, 19, 4, t->accent, t->panel, t->warn);
         hud_fb_text(static_fb, 9, 9, "< LIST", 1, t->warn);
@@ -819,10 +929,75 @@ static inline void hud_render_chrome(uint16_t *static_fb, uint8_t screen, uint8_
             hud_fb_cyber_panel(static_fb, 6, 26, 308, 92, 4, t->primary, t->panel, t->accent);
             hud_fb_cyber_panel(static_fb, 6, 124, 308, 98, 4, t->accent, t->panel, t->primary);
         }
+    } else if (screen==SCR_LAMP) {
+        hud_fb_fill(static_fb,0,0,HUD_W,HUD_H,0xFFFFU);
+        hud_fb_text(static_fb,70,221,"SCREEN LAMP // TAP TO RETURN",1,0x0000U);
+    } else if (screen == SCR_LOG) {
+        hud_fb_cyber_panel(static_fb,4,3,58,19,4,t->accent,t->panel,t->warn);
+        hud_fb_text(static_fb,12,9,"< HOME",1,t->warn);
+        hud_fb_text(static_fb,72,9,"KEPLER // DATA LOG",1,t->text_hi);
+        hud_fb_cyber_panel(static_fb,244,3,72,19,3,t->primary,t->panel,t->accent);
+        hud_fb_text(static_fb,253,9,"60/40 SET",1,t->accent);
+        hud_fb_fill(static_fb,4,46,312,1,t->dim);
+        hud_fb_cyber_panel(static_fb,4,197,76,22,4,t->primary,t->panel,t->accent);
+        hud_fb_cyber_panel(static_fb,240,197,76,22,4,t->primary,t->panel,t->accent);
+        hud_fb_text(static_fb,18,205,"< NEWER",1,t->primary);
+        hud_fb_text(static_fb,258,205,"OLDER >",1,t->primary);
     } else if (screen == SCR_SETTINGS) {
         hud_fb_cyber_panel(static_fb, 4, 3, 62, 19, 4, t->accent, t->panel, t->warn);
         hud_fb_text(static_fb, 11, 9, "< HOME", 1, t->warn);
-        hud_fb_text(static_fb, 76, 9, "KEPLER CONFIG", 1, t->text_hi);
+        kt_button(static_fb,72,3,96,19,"TUNE  /  25",t,true);
+        hud_fb_fill(static_fb, 4, 220, 312, 1, t->dim);
+    } else if (screen == SCR_FLASHLIGHT) {
+        hud_fb_cyber_panel(static_fb, 4, 3, 62, 19, 4, t->accent, t->panel, t->warn);
+        hud_fb_text(static_fb, 11, 9, "< BACK", 1, t->warn);
+        hud_fb_text(static_fb, 76, 9, "SCREEN LAMP", 1, t->text_hi);
+        hud_fb_cyber_panel(static_fb, 212, 3, 104, 19, 3, t->primary, t->panel, t->accent);
+        hud_fb_text(static_fb, 224, 9, "TFT // STEADY", 1, t->accent);
+        hud_fb_fill(static_fb, 4, 220, 312, 1, t->dim);
+        hud_fb_text(static_fb, 14, 225, "EDGE CITY // FIELD LIGHT", 1, t->primary);
+    } else if (screen == SCR_WARNING) {
+        hud_fb_fill(static_fb, 0, 0, (int)HUD_W, (int)HUD_H, hud_rgb565_scale_pct(t->danger, 10U));
+        for (int sy = 34; sy < 216; sy += 6) {
+            hud_fb_fill(static_fb, 10, sy, 300, 1, hud_rgb565_scale_pct(t->danger, 18U));
+        }
+        hud_fb_cyber_panel(static_fb, 6, 4, 308, 214, 6, t->danger, hud_rgb565_scale_pct(t->bg, 85U), t->warn);
+        /* Top hazard header with diagonal chevron ticks */
+        hud_fb_fill(static_fb, 10, 8, 300, 20, hud_rgb565_scale_pct(t->danger, 55U));
+        for (int cx = 14; cx < 54; cx += 10) {
+            hud_fb_line(static_fb, cx, 26, cx + 8, 10, t->warn);
+            hud_fb_line(static_fb, cx + 1, 26, cx + 9, 10, t->warn);
+        }
+        for (int cx = 258; cx < 298; cx += 10) {
+            hud_fb_line(static_fb, cx, 26, cx + 8, 10, t->warn);
+            hud_fb_line(static_fb, cx + 1, 26, cx + 9, 10, t->warn);
+        }
+        hud_fb_text(static_fb, 92, 14, "KEPLER // FIELD ALERT", 1, 0xFFFFU);
+        /* Sci-fi diamond + hazard triangle emblem on left */
+        hud_fb_line(static_fb, 54, 42, 88, 76, t->danger);
+        hud_fb_line(static_fb, 88, 76, 54, 110, t->danger);
+        hud_fb_line(static_fb, 54, 110, 20, 76, t->danger);
+        hud_fb_line(static_fb, 20, 76, 54, 42, t->danger);
+        hud_fb_line(static_fb, 54, 50, 30, 94, t->warn);
+        hud_fb_line(static_fb, 54, 50, 78, 94, t->warn);
+        hud_fb_line(static_fb, 30, 94, 78, 94, t->warn);
+        hud_fb_fill(static_fb, 52, 62, 4, 18, t->warn);
+        hud_fb_fill(static_fb, 52, 84, 4, 5, t->warn);
+        /* Right-side telemetry panel frame */
+        hud_fb_cyber_panel(static_fb, 98, 36, 208, 124, 5, t->warn, t->panel, t->danger);
+        hud_fb_text(static_fb, 108, 44, "ANOMALY SOURCE", 1, t->accent);
+        hud_fb_fill(static_fb, 108, 72, 188, 1, t->dim);
+        hud_fb_text(static_fb, 108, 80, "DETECTION SCORE", 1, t->accent);
+        hud_fb_text(static_fb, 108, 114, "3S DETECTIONS", 1, t->accent);
+        /* Large Dismiss button above global bottom bar */
+        hud_fb_cyber_panel(static_fb, 56, 170, 208, 38, 5, t->warn, hud_rgb565_scale_pct(t->danger, 32U), 0xFFFFU);
+        hud_fb_text(static_fb, 96, 182, "ACKNOWLEDGE", 2, 0xFFFFU);
+    } else if (screen == SCR_CPU) {
+        hud_fb_cyber_panel(static_fb, 4, 3, 62, 19, 4, t->accent, t->panel, t->warn);
+        hud_fb_text(static_fb, 11, 9, "< HOME", 1, t->warn);
+        hud_fb_text(static_fb, 76, 9, "CORE LOAD / ESTIMATED TASK SPLIT", 1, t->text_hi);
+        hud_fb_cyber_panel(static_fb, 6, 28, 150, 188, 4, t->primary, t->panel, t->accent);
+        hud_fb_cyber_panel(static_fb, 164, 28, 150, 188, 4, t->accent, t->panel, t->primary);
         hud_fb_fill(static_fb, 4, 220, 312, 1, t->dim);
     }
 }
@@ -830,6 +1005,13 @@ static inline void hud_render_chrome(uint16_t *static_fb, uint8_t screen, uint8_
 static inline int hud_path_clamp_int(int v, int lo, int hi)
 {
     return (v < lo) ? lo : (v > hi) ? hi : v;
+}
+
+/* Portable floor(v / 256), including negative values and INT32_MIN. */
+static inline int32_t hud_path_div256_floor(int32_t v)
+{
+    if (v >= 0) return v / 256;
+    return -1 - ((-1 - v) / 256);
 }
 
 /* Twelve-segment reticle rings use only integer/Q15 math (no libm). */
@@ -893,7 +1075,7 @@ static inline void hud_fb_draw_path_map(uint16_t *fb, const hud_state_t *st, con
     hud_fb_line(fb, mx + mw / 2 - 4, my + mh - 1, mx + mw / 2 + 4, my + mh - 1, t->accent);
     hud_fb_line(fb, mx, my + mh / 2 - 4, mx, my + mh / 2 + 4, t->accent);
     hud_fb_line(fb, mx + mw - 1, my + mh / 2 - 4, mx + mw - 1, my + mh / 2 + 4, t->accent);
-    /* Tactical corner brackets on the outer frame */
+    /* Containment corner brackets on the outer frame */
     hud_fb_line(fb, frame_x, frame_y, frame_x + 10, frame_y, t->primary);
     hud_fb_line(fb, frame_x, frame_y, frame_x, frame_y + 8, t->primary);
     hud_fb_line(fb, frame_x + frame_w - 11, frame_y, frame_x + frame_w - 1, frame_y, t->primary);
@@ -903,6 +1085,7 @@ static inline void hud_fb_draw_path_map(uint16_t *fb, const hud_state_t *st, con
     hud_fb_line(fb, frame_x + frame_w - 11, frame_y + frame_h - 1, frame_x + frame_w - 1, frame_y + frame_h - 1, t->primary);
     hud_fb_line(fb, frame_x + frame_w - 1, frame_y + frame_h - 9, frame_x + frame_w - 1, frame_y + frame_h - 1, t->primary);
 
+    const bool yaw_ok = st->home_pose_valid && (st->path_yaw_deg >= 0.0f && st->path_yaw_deg < 360.0f);
     uint8_t n = st->path_count;
     if (n > 64U) n = 64U;
     int32_t min_x = -50, max_x = 50, min_y = -50, max_y = 50;
@@ -927,8 +1110,8 @@ static inline void hud_fb_draw_path_map(uint16_t *fb, const hud_state_t *st, con
     int32_t sc = (sc_x < sc_y) ? sc_x : sc_y;
     if (sc < 1) sc = 1;
 
-    int ox = mx + mw / 2 + (int)(((0 - cx_w) * sc) >> 8);
-    int oy = my + mh / 2 - (int)(((0 - cy_w) * sc) >> 8);
+    int ox = mx + mw / 2 + (int)hud_path_div256_floor((0 - cx_w) * sc);
+    int oy = my + mh / 2 - (int)hud_path_div256_floor((0 - cy_w) * sc);
     if (ox >= mx + 3 && ox < mx + mw - 3 && oy >= my + 3 && oy < my + mh - 3) {
         hud_fb_line(fb, ox - 3, oy, ox + 3, oy, t->warn);
         hud_fb_line(fb, ox, oy - 3, ox, oy + 3, t->warn);
@@ -938,8 +1121,8 @@ static inline void hud_fb_draw_path_map(uint16_t *fb, const hud_state_t *st, con
     int prev_sx = cur_sx, prev_sy = cur_sy;
     for (uint8_t i = 0U; i < n; i++) {
         uint8_t idx = (n < 64U) ? i : (uint8_t)((st->path_head + i) & 63U);
-        int sx = mx + mw / 2 + (int)(((st->path_x[idx] - cx_w) * sc) >> 8);
-        int sy = my + mh / 2 - (int)(((st->path_y[idx] - cy_w) * sc) >> 8);
+        int sx = mx + mw / 2 + (int)hud_path_div256_floor((st->path_x[idx] - cx_w) * sc);
+        int sy = my + mh / 2 - (int)hud_path_div256_floor((st->path_y[idx] - cy_w) * sc);
         if (sx < mx + 2) sx = mx + 2;
         if (sx > mx + mw - 3) sx = mx + mw - 3;
         if (sy < my + 2) sy = my + 2;
@@ -964,37 +1147,39 @@ static inline void hud_fb_draw_path_map(uint16_t *fb, const hud_state_t *st, con
     }
 
     if (n > 0U) {
-        /* Current position + heading vector arrow (clamped inside map) */
-        int hdeg = (int)st->path_yaw_deg - 90;
-        int ax = cur_sx + ((10 * hud_q15_cos(hdeg)) / 32768);
-        int ay = cur_sy + ((10 * hud_q15_sin(hdeg)) / 32768);
-        ax = hud_path_clamp_int(ax, mx + 2, mx + mw - 3);
-        ay = hud_path_clamp_int(ay, my + 2, my + mh - 3);
         if (cur_sx >= mx + 3 && cur_sx <= mx + mw - 4 &&
             cur_sy >= my + 3 && cur_sy <= my + mh - 4) {
             hud_fb_fill(fb, cur_sx - 3, cur_sy - 3, 6, 6, node_halo_c);
         }
-        hud_fb_line(fb, cur_sx, cur_sy, ax, ay, t->warn);
-        int fx = ax - cur_sx;
-        int fy = ay - cur_sy;
-        if (fx != 0 || fy != 0) {
-            int bx = ax - (fx * 3) / 10;
-            int by = ay - (fy * 3) / 10;
-            int px = -fy;
-            int py = fx;
-            int w1x = hud_path_clamp_int(bx + (px * 2) / 10, mx + 2, mx + mw - 3);
-            int w1y = hud_path_clamp_int(by + (py * 2) / 10, my + 2, my + mh - 3);
-            int w2x = hud_path_clamp_int(bx - (px * 2) / 10, mx + 2, mx + mw - 3);
-            int w2y = hud_path_clamp_int(by - (py * 2) / 10, my + 2, my + mh - 3);
-            hud_fb_line(fb, ax, ay, w1x, w1y, t->warn);
-            hud_fb_line(fb, ax, ay, w2x, w2y, t->warn);
+        if (yaw_ok) {
+            /* Heading vector arrow (clamped inside map). */
+            int hdeg = (int)st->path_yaw_deg - 90;
+            int ax = cur_sx + ((10 * hud_q15_cos(hdeg)) / 32768);
+            int ay = cur_sy + ((10 * hud_q15_sin(hdeg)) / 32768);
+            ax = hud_path_clamp_int(ax, mx + 2, mx + mw - 3);
+            ay = hud_path_clamp_int(ay, my + 2, my + mh - 3);
+            hud_fb_line(fb, cur_sx, cur_sy, ax, ay, t->warn);
+            int fx = ax - cur_sx;
+            int fy = ay - cur_sy;
+            if (fx != 0 || fy != 0) {
+                int bx = ax - (fx * 3) / 10;
+                int by = ay - (fy * 3) / 10;
+                int px = -fy;
+                int py = fx;
+                int w1x = hud_path_clamp_int(bx + (px * 2) / 10, mx + 2, mx + mw - 3);
+                int w1y = hud_path_clamp_int(by + (py * 2) / 10, my + 2, my + mh - 3);
+                int w2x = hud_path_clamp_int(bx - (px * 2) / 10, mx + 2, mx + mw - 3);
+                int w2y = hud_path_clamp_int(by - (py * 2) / 10, my + 2, my + mh - 3);
+                hud_fb_line(fb, ax, ay, w1x, w1y, t->warn);
+                hud_fb_line(fb, ax, ay, w2x, w2y, t->warn);
+            }
         }
         hud_fb_fill(fb, cur_sx - 2, cur_sy - 2, 4, 4, t->text_hi);
     } else {
         hud_fb_text(fb, mx + 8, my + mh / 2 - 4, "NO PATH DATA", 1, t->text_muted);
     }
 
-    /* Right-side tactical telemetry */
+    /* Right-side containment telemetry */
     char pbuf[32];
     const int rx = 220;
     hud_fb_fill(fb, rx, 132, 3, 8, t->accent);
@@ -1003,30 +1188,46 @@ static inline void hud_fb_draw_path_map(uint16_t *fb, const hud_state_t *st, con
                 ((uint32_t)((int)st->anim_phase) & 1U) ? t->warn : scan_c);
     hud_fb_line(fb, rx, 141, 311, 141, grid_c);
     size_t p = 0U;
-    p = hud_str_append(pbuf, sizeof(pbuf), p, "DST:");
+    p = hud_str_append(pbuf, sizeof(pbuf), p, "TRIP:");
     p = hud_fmt_fixed_append(pbuf, sizeof(pbuf), p, st->path_dist_m, 2U);
     (void)hud_str_append(pbuf, sizeof(pbuf), p, "M");
     hud_fb_text(fb, rx, 146, pbuf, 1, t->primary);
 
     p = 0U;
     p = hud_str_append(pbuf, sizeof(pbuf), p, "YAW:");
-    p = hud_fmt_i32_append(pbuf, sizeof(pbuf), p, (int32_t)st->path_yaw_deg, 1U, ' ');
-    (void)hud_str_append(pbuf, sizeof(pbuf), p, "D");
+    if (yaw_ok) {
+        p = hud_fmt_i32_append(pbuf, sizeof(pbuf), p, (int32_t)st->path_yaw_deg, 1U, ' ');
+        (void)hud_str_append(pbuf, sizeof(pbuf), p, "D");
+    } else {
+        (void)hud_str_append(pbuf, sizeof(pbuf), p, "--");
+    }
     hud_fb_text(fb, rx, 160, pbuf, 1, t->warn);
 
     p = 0U;
-    p = hud_str_append(pbuf, sizeof(pbuf), p, "PTS:");
-    p = hud_fmt_i32_append(pbuf, sizeof(pbuf), p, (int32_t)n, 1U, ' ');
-    (void)hud_str_append(pbuf, sizeof(pbuf), p, "/64");
+    p = hud_str_append(pbuf, sizeof(pbuf), p, "HOME:");
+    p = hud_fmt_fixed_append(pbuf, sizeof(pbuf), p, st->home_dist_m, 2U);
+    (void)hud_str_append(pbuf, sizeof(pbuf), p, "M");
     hud_fb_text(fb, rx, 174, pbuf, 1, t->text_hi);
 
     uint16_t status_c = st->mag_ok ? t->accent : t->warn;
     hud_fb_fill(fb, rx, 186, 92, 12, hud_rgb565_scale_pct(status_c, 25U));
     hud_fb_fill(fb, rx, 186, 2, 12, status_c);
-    hud_fb_text(fb, rx + 6, 188, st->mag_ok ? "MAG:ALIGN" : "IMU:ONLY", 1, status_c);
+    hud_fb_text(fb, rx + 6, 188, yaw_ok ? "MAG LOCK" : "IMU ONLY", 1, status_c);
     hud_fb_line(fb, rx + 80, 188, rx + 88, 196, hud_rgb565_scale_pct(status_c, 45U));
     hud_fb_line(fb, rx, 201, 311, 201, grid_c);
-    hud_fb_text(fb, rx, 204, "[P] GRAPH", 1, t->text_muted);
+    home_result_t cue = kepler_pointer(st->home_dist_m, st->home_bearing_deg,
+                                       st->path_yaw_deg, st->home_pose_valid);
+    if (cue.state == HOME_INVALID || cue.state == HOME_NEAR) {
+        hud_fb_text(fb, rx, 204, cue.state == HOME_NEAR ? "AT ORIGIN" : "NO NAV FIX", 1, t->text_muted);
+    } else {
+        p = hud_fmt_fixed_append(pbuf, sizeof(pbuf), 0U, st->home_dist_m, 1U);
+        p = hud_str_append(pbuf, sizeof(pbuf), p, cue.state == HOME_TURN ? "M TURN " : "M ");
+        p = hud_str_append(pbuf, sizeof(pbuf), p, fabsf(cue.relative_deg) < 3 ? "FWD" :
+                           (cue.relative_deg < 0 ? "L" : "R"));
+        if (fabsf(cue.relative_deg) >= 3)
+            p = hud_fmt_i32_append(pbuf, sizeof(pbuf), p, (int32_t)(fabsf(cue.relative_deg)+0.5f), 1U, ' ');
+        hud_fb_text(fb, rx, 204, pbuf, 1, t->accent);
+    }
 }
 
 /* =========================================================================
@@ -1062,48 +1263,63 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
     char buf[48];
 
     if (st->screen == SCR_MAIN) {
-        /* 1. Uptime + live bus heartbeat: ~10 Hz */
-        if (full || st->uptime_sec != c->prev_uptime_sec || (c->tick_div & 1U) == 0U) {
-            if (!full) hud_fb_copy_rect(static_fb, work_fb, 12U, 7U, 68U, 10U);
-            size_t p = 0U;
-            p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)((st->uptime_sec / 60U) % 60U), 2U, '0');
-            p = hud_str_append(buf, sizeof(buf), p, ":");
-            (void)hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)(st->uptime_sec % 60U), 2U, '0');
-            hud_fb_text(work_fb, 14, 8, buf, 1, t->primary);
-            for (int hb = 0; hb < 4; hb++) {
-                int hh = 2 + (int)((st->anim_phase + (uint32_t)hb * 2U + st->audio_pulse) % 6U);
-                uint16_t hc = (st->radar_tgt_count > 0U && hb == 3) ? t->warn :
-                              ((hb & 1) ? t->accent : t->primary);
-                hud_fb_fill(work_fb, 54 + hb * 5, 16 - hh, 3, hh, hc);
+        /* Uptime is hours:minutes:seconds. The small meter follows microphone activity. */
+        if (full || st->uptime_sec != c->prev_uptime_sec || st->warn_level != c->prev_warn_level || (c->tick_div & 1U) == 0U) {
+            if (!full) hud_fb_copy_rect(static_fb, work_fb, 5U, 4U, 82U, 14U);
+            size_t p = hud_fmt_i32_append(buf,sizeof(buf),0U,(int32_t)(st->uptime_sec/3600U%100U),2U,'0');
+            p = hud_str_append(buf,sizeof(buf),p,":");
+            p = hud_fmt_i32_append(buf,sizeof(buf),p,(int32_t)(st->uptime_sec/60U%60U),2U,'0');
+            p = hud_str_append(buf,sizeof(buf),p,":");
+            (void)hud_fmt_i32_append(buf,sizeof(buf),p,(int32_t)(st->uptime_sec%60U),2U,'0');
+            hud_fb_text(work_fb, 6, 8, buf, 1, t->text_hi);
+            for (int hb = 0; hb < 7; hb++) {
+                int hh = st->en_mic ? (int)(st->audio_mesh[1 + hb*10/6][7] + 1) / 2 : 0;
+                if (hh > 6) hh = 6;
+                hud_fb_fill(work_fb, 59 + hb * 4, 11 - hh, 2, 2 * hh + 1,
+                    st->warn_level ? t->warn : hh ? t->primary : t->dim);
             }
-            if (!full) hud_dirty_add(dirty, 12U, 7U, 68U, 10U);
+            if (!full) hud_dirty_add(dirty,5U,4U,82U,14U);
             c->prev_uptime_sec = st->uptime_sec;
         }
 
-        /* 2. (MUTE replaced by static PATH MAP shortcut on bottom-left) */
-
-        /* 3. Wave 2x2 matrix: open corner-ticked selector tiles (no heavy boxes) */
-        if (full || st->wave_src != c->prev_wave_src) {
-            static const char * const tl[4] = { "01 RDR", "02 IMU", "03 ENV", "04 MIC" };
-            if (!full) hud_fb_copy_rect(static_fb, work_fb, 220U, 29U, 92U, 62U);
-            for (uint8_t i = 0U; i < 4U; i++) {
-                int tx = 220 + (int)(i % 2U) * 47;
-                int ty = 29 + (int)(i / 2U) * 32;
-                bool active = (st->wave_src == i);
-                hud_fb_fill(work_fb, tx, ty, 45, 30, active ? t->dim : t->panel);
-                hud_fb_box(work_fb, tx, ty, 45, 30,
-                           active ? t->accent : hud_rgb565_scale_pct(t->dim, 35U));
-                hud_fb_fill(work_fb, tx, ty + 28, 45, 2, active ? t->warn : t->dim);
-                if (active) {
-                    hud_fb_line(work_fb, tx + 3, ty + 3, tx + 10, ty + 3, t->warn);
-                    hud_fb_line(work_fb, tx + 3, ty + 3, tx + 3, ty + 10, t->warn);
-                }
-                hud_fb_text(work_fb, tx + 4, ty + 11, tl[i], 1, active ? t->text_hi : t->primary);
-            }
-            if (!full) hud_dirty_add(dirty, 220U, 29U, 92U, 62U);
+        /* The stored record count belongs to the currently selected log tab. */
+        if (full || st->incident_total != c->prev_log_total || st->log_tab != c->prev_log_tab) {
+            static const char * const labels[] = {"ALERT LOG","VOICE LOG","SYSTEM LOG","SENSOR LOG"};
+            if (!full) hud_fb_copy_rect(static_fb,work_fb,115,6,90,11);
+            hud_fb_text(work_fb,115,8,labels[st->log_tab & 3U],1,t->text_hi);
+            if (st->incident_total > 999U) hud_str_append(buf,sizeof(buf),0U,"999+");
+            else hud_fmt_i32_append(buf,sizeof(buf),0U,(int32_t)st->incident_total,2U,'0');
+            hud_fb_text(work_fb,205-(int)strlen(buf)*6,8,buf,1,st->incident_total?t->primary:t->text_muted);
+            if (!full) hud_dirty_add(dirty,115,6,90,11);
+            c->prev_log_total = st->incident_total;
+            c->prev_log_tab = st->log_tab;
+        }
+        if (full || st->flashlight_mode != c->prev_flashlight_mode || st->muted != c->prev_muted) {
+            bool lamp = st->flashlight_mode != 0U;
+            hud_fb_chamfer(work_fb,4,142,52,20,3,lamp?t->warn:t->dim,lamp?t->warn:t->panel);
+            hud_fb_text(work_fb,lamp?9:6,149,lamp?"LAMP ON":"LAMP OFF",1,lamp?t->panel:t->text_hi);
+            hud_fb_chamfer(work_fb,60,142,52,20,3,st->muted?t->warn:t->dim,st->muted?t->warn:t->panel);
+            hud_fb_text(work_fb,65,149,st->muted?"SPK OFF":"SPK  ON",1,st->muted?t->panel:t->text_hi);
+            if (!full) hud_dirty_add(dirty,4U,142U,108U,20U);
+            c->prev_flashlight_mode = st->flashlight_mode;
+            c->prev_muted = st->muted;
         }
 
-        /* 4. Center Core: Layout 0=CYBER Orb, 1=COMPACT Orb+Telemetry, 2=TACTICAL Scope */
+        if (full || st->wave_src != c->prev_wave_src) {
+            static const char * const tl[4] = { "RADAR", "IMU", "ENV", "MIC" };
+            if (!full) hud_fb_copy_rect(static_fb,work_fb,220,26,92,70);
+            for (uint8_t i = 0U; i < 4U; i++) {
+                int tx = 220 + (i % 2) * 47;
+                int ty = 26 + (i / 2) * 36;
+                bool active = st->wave_src == i;
+                hud_fb_chamfer(work_fb,tx,ty,45,34,4,active?t->primary:t->dim,active?t->primary:t->panel);
+                hud_instrument_icon(work_fb,tx+16,ty+5,i==3U?SENS_MIC:i,active?t->panel:t->primary);
+                hud_fb_text(work_fb,tx+23-(int)strlen(tl[i])*3,ty+22,tl[i],1,active?t->panel:t->text_hi);
+            }
+            if (!full) hud_dirty_add(dirty,220,26,92,70);
+        }
+
+        /* 4. Center Core: Layout 0=CYBER Orb, 1=COMPACT Orb+Telemetry, 2=CONTAINMENT Scope */
         if (st->layout_id == 2U) {
             if (full || (c->tick_div % 3U) == 0U) {
                 hud_fb_fill(work_fb, 120, 39, ORB_W, ORB_H, hud_rgb565_scale_pct(t->bg, 75U));
@@ -1123,11 +1339,12 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
                     hud_fb_fill(work_fb, scx - 2, scy - tr - 2, 5, 5, t->warn);
                 }
                 hud_fb_fill(work_fb, scx - 2, scy - 2, 4, 4, t->text_hi);
+                uint8_t risk_v = (st->containment_risk_pct > 0U) ? st->containment_risk_pct : st->anom_score;
                 size_t p = 0U;
-                p = hud_str_append(buf, sizeof(buf), p, "ANM:");
-                p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->anom_score, 2U, ' ');
+                p = hud_str_append(buf, sizeof(buf), p, "FLX:");
+                p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)risk_v, 2U, ' ');
                 (void)hud_str_append(buf, sizeof(buf), p, "%");
-                hud_fb_text(work_fb, 134, 114, buf, 1, (st->anom_score >= 60U) ? t->warn : t->primary);
+                hud_fb_text(work_fb, 134, 114, buf, 1, (risk_v >= 45U) ? t->warn : t->primary);
                 if (!full) hud_dirty_add(dirty, 120U, 39U, ORB_W, ORB_H);
             }
         } else if (orb_fb && st->orb_ack_seq > 0U && (full || st->orb_ack_seq != c->prev_orb_ack_seq)) {
@@ -1149,6 +1366,39 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
             c->prev_orb_ack_seq = st->orb_ack_seq;
         }
 
+        /* 4b. 3-Containment-Cell Status Strip (x=118..210, y=124..131, clear of gutters/orb/gauges) */
+        {
+            uint8_t cmask = (uint8_t)((st->cell_status[0] & 3U) |
+                                      ((st->cell_status[1] & 3U) << 2) |
+                                      ((st->cell_status[2] & 3U) << 4));
+            if (full || cmask != c->prev_cell_mask || st->warn_level != c->prev_warn_level ||
+                (st->warn_level > 0U && (c->tick_div & 1U) == 0U)) {
+                static const char * const c_lbl[3] = { "C1", "C2", "C3" };
+                static const uint16_t c_nom[3] = { 0x981FU, 0x04BFU, 0x07E0U };
+                hud_fb_fill(work_fb, 118, 124, 92, 8, t->bg);
+                for (int ci = 0; ci < 3; ci++) {
+                    int cx = 119 + ci * 31;
+                    uint8_t cs = st->cell_status[ci];
+                    if (cs == 0U && st->warn_level > 0U) {
+                        cs = st->warn_level;
+                    }
+                    uint16_t pip = (cs >= 2U) ? (((st->anim_phase & 2U) != 0U) ? 0xF800U : 0xF81FU) :
+                                   (cs == 1U) ? 0xFD20U :
+                                   c_nom[ci];
+                    uint16_t brd = (cs > 0U) ? pip : t->dim;
+                    hud_fb_fill(work_fb, cx, 124, 1, 8, brd);
+                    hud_fb_fill(work_fb, cx + 27, 124, 1, 8, brd);
+                    hud_fb_text(work_fb, cx + 2, 125, c_lbl[ci], 1, (cs > 0U) ? pip : t->text_hi);
+                    hud_fb_fill(work_fb, cx + 15, 126, 11, 4, pip);
+                    if (ci == 0 && cs == 0U) {
+                        hud_fb_fill(work_fb, cx + 15, 126, 5, 4, 0x07E0U); /* Green+Violet LED */
+                    }
+                }
+                if (!full) hud_dirty_add(dirty, 118U, 124U, 92U, 8U);
+                c->prev_cell_mask = cmask;
+            }
+        }
+
         /* 5. Staggered Element-by-Element Updates (lively, never full-screen at once) */
         bool wave_due = full || ((c->tick_div & 1U) == 0U) ||
                         (st->wave_src != c->prev_wave_src) ||
@@ -1156,16 +1406,17 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
         if (wave_due) {
             static const char * const wlbl[4] = { "60G RAW", "IMU ACC", "ENV TMP", "PDM MIC" };
             if (!full) hud_fb_copy_rect(static_fb, work_fb, 8U, 27U, 100U, 78U);
-            hud_fb_line(work_fb, 8, 27, 18, 27, t->accent);
-            hud_fb_line(work_fb, 8, 27, 8, 37, t->accent);
             hud_fb_line(work_fb, 106, 104, 96, 104, t->dim);
             hud_fb_line(work_fb, 106, 104, 106, 94, t->dim);
-            if (st->wave_src == 0U && !st->radar_stream_ok) {
-                hud_fb_text(work_fb, 10, 29, wlbl[0], 1, t->warn);
+            const bool enabled[4] = {st->en_radar, st->en_imu, st->en_env, st->en_mic};
+            bool paused = !enabled[st->wave_src % 4U];
+            if (paused || (st->wave_src == 0U && !st->radar_stream_ok) ||
+                (st->wave_src == 1U && !st->imu_ok) || (st->wave_src == 2U && !st->climate_valid)) {
+                hud_fb_text(work_fb, 10, 29, wlbl[st->wave_src % 4U], 1, t->warn);
                 hud_fb_box(work_fb, 8, 39, 100, 64, t->dim);
                 hud_fb_line(work_fb, 10, 71, 105, 71, t->dim);
                 hud_fb_fill(work_fb, 20, 62, 76, 16, t->dim);
-                hud_fb_text(work_fb, 26, 66, "NO CONN", 1, t->warn);
+                hud_fb_text(work_fb, 30, 66, paused ? "DISABLED" : "NO SIGNAL", 1, t->warn);
             } else {
                 const float *wp = (st->wave_src == 1U) ? st->f_acc[2] :
                                   (st->wave_src == 2U) ? st->f_env1[0] :
@@ -1200,15 +1451,19 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
             hud_fb_line(work_fb, 118, 150, 118, 158, t->accent);
             hud_fb_line(work_fb, 158, 211, 150, 211, t->dim);
             hud_fb_line(work_fb, 158, 211, 158, 203, t->dim);
-            hud_fb_arc_gauge(work_fb, 139, 172, 18, (int)st->imu_pct, (int)st->anim_phase, t->primary, t->dim);
-            size_t p = 0U;
-            p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->imu_pct, 2U, ' ');
-            (void)hud_str_append(buf, sizeof(buf), p, "%");
-            hud_fb_text(work_fb, 129, 169, buf, 1, t->text_hi);
-            p = 0U;
-            p = hud_fmt_fixed_append(buf, sizeof(buf), p, st->accel_g, 1U);
-            (void)hud_str_append(buf, sizeof(buf), p, "G");
-            hud_fb_text(work_fb, 127, 198, buf, 1, t->accent);
+            if (st->en_imu && st->imu_ok) {
+                hud_fb_arc_gauge(work_fb, 139, 172, 18, (int)st->imu_pct, (int)st->anim_phase, t->primary, t->dim);
+                size_t p = 0U;
+                p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->imu_pct, 2U, ' ');
+                (void)hud_str_append(buf, sizeof(buf), p, "%");
+                hud_fb_text(work_fb, 139 - (int)strlen(buf)*3, 169, buf, 1, t->text_hi);
+                p = 0U;
+                p = hud_fmt_fixed_append(buf, sizeof(buf), p, st->accel_g, 1U);
+                (void)hud_str_append(buf, sizeof(buf), p, "G");
+                hud_fb_text(work_fb, 127, 198, buf, 1, t->accent);
+            } else {
+                hud_fb_text(work_fb,133,169,"--",1,t->text_muted);
+            }
             if (!full) hud_dirty_add(dirty, 118U, 150U, 42U, 62U);
         }
 
@@ -1219,50 +1474,49 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
             hud_fb_line(work_fb, 168, 150, 168, 158, t->accent);
             hud_fb_line(work_fb, 208, 211, 200, 211, t->dim);
             hud_fb_line(work_fb, 208, 211, 208, 203, t->dim);
-            hud_fb_arc_gauge(work_fb, 189, 172, 18, (int)st->env_pct, (int)st->anim_phase + 8, t->accent, t->dim);
-            size_t p = 0U;
-            p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->env_pct, 2U, ' ');
-            (void)hud_str_append(buf, sizeof(buf), p, "%");
-            hud_fb_text(work_fb, 180, 169, buf, 1, t->text_hi);
-            p = 0U;
-            p = hud_fmt_fixed_append(buf, sizeof(buf), p, st->temp_c, 1U);
-            (void)hud_str_append(buf, sizeof(buf), p, "C");
-            hud_fb_text(work_fb, 173, 198, buf, 1, t->primary);
+            if (st->en_env && st->climate_valid) {
+                hud_fb_arc_gauge(work_fb, 189, 172, 18, (int)st->hum_pct, (int)st->anim_phase + 8, t->accent, t->dim);
+                size_t p = 0U;
+                p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->hum_pct, 2U, ' ');
+                (void)hud_str_append(buf, sizeof(buf), p, "%");
+                hud_fb_text(work_fb, 189 - (int)strlen(buf)*3, 169, buf, 1, t->text_hi);
+                p = 0U;
+                p = hud_fmt_fixed_append(buf, sizeof(buf), p, st->temp_c, 1U);
+                (void)hud_str_append(buf, sizeof(buf), p, "C");
+                hud_fb_text(work_fb, 173, 198, buf, 1, t->primary);
+            } else {
+                hud_fb_text(work_fb,183,169,"--",1,t->text_muted);
+            }
             if (!full) hud_dirty_add(dirty, 168U, 150U, 42U, 62U);
         }
 
         /* 5d. Atmos / RF: ~5.5 Hz (phase 1 of 4) */
         if (full || (c->tick_div % 4U) == 1U) {
             if (!full) hud_fb_copy_rect(static_fb, work_fb, 220U, 103U, 92U, 40U);
-            hud_fb_fill(work_fb, 220, 103, 2, 40, t->accent);
             size_t p = 0U;
-            p = hud_str_append(buf, sizeof(buf), p, "P:");
-            p = hud_fmt_fixed_append(buf, sizeof(buf), p, st->press_hpa, 1U);
-            p = hud_str_append(buf, sizeof(buf), p, " H:");
-            p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->hum_pct, 2U, ' ');
-            (void)hud_str_append(buf, sizeof(buf), p, "%");
-            hud_fb_text(work_fb, 222, 105, buf, 1, t->primary);
-
-            p = 0U;
-            p = hud_str_append(buf, sizeof(buf), p, "WIFI:");
-            (void)hud_str_append(buf, sizeof(buf), p, st->wifi_init_ok ? (st->wifi_ap_count ? "SCAN" : "RDY") : "NO");
-            hud_fb_text(work_fb, 222, 118, buf, 1, st->wifi_init_ok ? t->primary : t->warn);
-            int wbars = !st->wifi_init_ok ? 0 : (st->wifi_ap_count ? 4 : 2);
-            hud_fb_rssi_bars(work_fb, 294, 117, wbars, t->accent, t->dim);
-
-            p = 0U;
-            p = hud_str_append(buf, sizeof(buf), p, "BLE:");
-            if (!st->ble_init_ok) {
-                (void)hud_str_append(buf, sizeof(buf), p, "NO");
-            } else if (st->ble_dev_count > 0U) {
-                p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->ble_best_rssi, 1U, ' ');
-                (void)hud_str_append(buf, sizeof(buf), p, "DB");
-            } else {
-                (void)hud_str_append(buf, sizeof(buf), p, "SCAN");
+            if (st->en_env && st->pressure_valid) {
+                p = hud_fmt_i32_append(buf,sizeof(buf),0U,(int32_t)(st->press_hpa+0.5f),1U,' ');
+                (void)hud_str_append(buf,sizeof(buf),p," HPA");
+                hud_fb_text(work_fb,221,105,buf,1,t->text_hi);
+            } else hud_fb_text(work_fb,221,105,"-- HPA",1,t->text_muted);
+            hud_fb_text(work_fb,275,105,"HOME >",1,t->primary);
+            for (int i = 0; i < 2; ++i) {
+                bool on = i ? st->en_ble : st->en_wifi;
+                bool ready = i ? st->ble_init_ok : st->wifi_init_ok;
+                int count = i ? st->ble_dev_count : st->wifi_ap_count;
+                int dbm = i ? st->ble_best_rssi : st->wifi_best_rssi;
+                int bars = on && ready && count ? hud_signal_bars(dbm) : 0;
+                int y = 119 + i * 14;
+                hud_fb_text(work_fb,221,y,i ? "BLE" : "WIFI",1,t->primary);
+                const char *value = !on ? "OFF" : !ready ? "WAIT" : !count ? "SCAN" : "--";
+                if (bars) {
+                    p = hud_fmt_i32_append(buf,sizeof(buf),0U,dbm,1U,' ');
+                    (void)hud_str_append(buf,sizeof(buf),p,"DBM");
+                    value = buf;
+                }
+                hud_fb_text(work_fb,290-(int)strlen(value)*6,y,value,1,t->text_hi);
+                hud_fb_rssi_bars(work_fb,297,y-2,bars,t->primary,t->dim);
             }
-            hud_fb_text(work_fb, 222, 131, buf, 1, st->ble_init_ok ? t->accent : t->warn);
-            int bbars = !st->ble_init_ok ? 0 : (st->ble_dev_count ? 4 : 1);
-            hud_fb_rssi_bars(work_fb, 294, 130, bbars, t->primary, t->dim);
             if (!full) hud_dirty_add(dirty, 220U, 103U, 92U, 40U);
         }
 
@@ -1295,62 +1549,105 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
             c->prev_m55 = st->m55_load_pct;
         }
 
-        /* 7. Footer: on toast state/text change or 4 Hz (never 22 Hz!) */
+        /* 7. Footer: multi-tier warning severity + [ACK]/ACK'D, toast, or nominal online bar */
         bool toast_active = (st->toast_ticks > 0U);
         bool toast_changed = (toast_active != c->prev_toast_active) ||
                              (toast_active && strncmp(c->prev_toast_msg, st->toast_msg, sizeof(c->prev_toast_msg)) != 0);
-        if (full || toast_changed || (!toast_active && (c->tick_div % 5U) == 0U)) {
-            if (toast_active) {
-                hud_fb_fill(work_fb, 6, 223, 308, 13, t->dim);
-                hud_fb_box(work_fb, 6, 223, 308, 13, (st->anim_phase & 2U) ? t->warn : t->accent);
-                hud_fb_fill(work_fb, 9, 227, 4, 5, t->warn);
+        bool warn_changed = (st->warn_level != c->prev_warn_level) ||
+                            (st->warn_ack_active != c->prev_warn_ack) ||
+                            (st->containment_risk_pct != c->prev_risk_pct);
+        if (full || warn_changed || toast_changed || st->voice_listening != c->prev_listening || (st->warn_level > 0U && (c->tick_div & 1U) == 0U) ||
+            (!toast_active && st->warn_level == 0U && (c->tick_div % 5U) == 0U)) {
+            if (st->warn_level > 0U) {
+                bool crit = (st->warn_level >= 2U);
+                uint16_t w_bg = crit ? 0x3004U : 0x3060U;
+                uint16_t w_brd = crit ? (((st->anim_phase & 2U) != 0U) ? 0xF800U : 0xF81FU) : 0xFFE0U;
+                uint16_t w_fg = crit ? 0xFBDFU : 0xFFE0U;
+                hud_fb_fill(work_fb, 6, 222, 308, 15, w_bg);
+                hud_fb_box(work_fb, 6, 222, 308, 15, w_brd);
+                hud_fb_fill(work_fb, 9, 226, 4, 7, w_brd);
+                size_t wp = 0U;
+                if (toast_active) {
+                    wp = hud_str_append_n(buf, sizeof(buf), wp, st->toast_msg, 22U);
+                    memcpy(c->prev_toast_msg, st->toast_msg, sizeof(c->prev_toast_msg));
+                } else {
+                    wp = hud_str_append(buf, sizeof(buf), wp, crit ? "ALERT SCORE " : "WATCH SCORE ");
+                    wp = hud_fmt_i32_append(buf, sizeof(buf), wp, (int32_t)st->containment_risk_pct, 2U, ' ');
+                    (void)hud_str_append(buf, sizeof(buf), wp, "%");
+                    c->prev_toast_msg[0] = '\0';
+                }
+                hud_fb_text(work_fb, 17, 226, buf, 1, w_fg);
+                if (!st->warn_ack_active) {
+                    hud_fb_fill(work_fb, 256, 224, 55, 11, w_brd);
+                    hud_fb_text(work_fb, 268, 226, "[ACK]", 1, 0x0000U);
+                } else {
+                    hud_fb_box(work_fb, 256, 224, 55, 11, t->dim);
+                    hud_fb_text(work_fb, 268, 226, "ACK'D", 1, t->text_hi);
+                }
+            } else if (toast_active) {
+                hud_fb_fill(work_fb, 6, 222, 308, 15, t->dim);
+                hud_fb_box(work_fb, 6, 222, 308, 15, (st->anim_phase & 2U) ? t->warn : t->accent);
+                hud_fb_fill(work_fb, 9, 226, 4, 7, t->warn);
                 hud_fb_text(work_fb, 17, 226, st->toast_msg, 1, t->text_hi);
                 memcpy(c->prev_toast_msg, st->toast_msg, sizeof(c->prev_toast_msg));
             } else {
-                hud_fb_fill(work_fb, 6, 223, 308, 13, t->bg);
+                hud_fb_fill(work_fb, 6, 222, 308, 15, t->bg);
                 hud_fb_fill(work_fb, 6, 222, 308, 1, t->dim);
                 hud_fb_fill(work_fb, 8, 227, 3, 5, (st->anim_phase & 4U) ? t->accent : t->primary);
                 hud_fb_text(work_fb, 14, 226,
-                            ((st->uptime_sec / 6U) & 1U) ? "KEPLER-E84 // U55 NPU" : "KEPLER-E84 ONLINE",
+                            st->voice_listening ? "KEPLER // LISTENING" :
+                            !st->anom_en ? "WATCH // OFFLINE" :
+                            st->warn_ack_active ? "WATCH // ACKNOWLEDGED" :
+                            ((st->uptime_sec / 6U) & 1U) ? "EDGE CITY // ON WATCH" :
+                            (st->en_log ? "KEPLER // LOGGING" : "KEPLER // RAW LOG OFF"),
                             1, t->primary);
-                int off = (int)(st->anim_phase % 12U);
-                for (int lx = 186 + off; lx <= 300; lx += 12) {
-                    hud_fb_line(work_fb, lx, 234, lx + 5, 225, t->dim);
-                    hud_fb_line(work_fb, lx + 1, 234, lx + 6, 225, t->accent);
-                }
+                bool ready = st->va_en && st->en_mic;
+                const char *status = st->voice_listening ? "SPEAK NOW" : ready ? "VOICE READY" : "VOICE OFF";
+                uint16_t ink = st->voice_listening ? t->primary : t->dim;
+                hud_fb_fill(work_fb,224,223,90,14,ink);
+                hud_fb_text(work_fb,269-(int)strlen(status)*3,226,status,1,st->voice_listening?t->panel:t->text_hi);
                 c->prev_toast_msg[0] = '\0';
             }
-            if (!full) hud_dirty_add(dirty, 6U, 223U, 308U, 13U);
+            if (!full) hud_dirty_add(dirty, 6U, 222U, 308U, 15U);
+            c->prev_listening = st->voice_listening;
             c->prev_toast_active = toast_active;
+            c->prev_warn_level = st->warn_level;
+            c->prev_warn_ack = st->warn_ack_active;
+            c->prev_risk_pct = st->containment_risk_pct;
         }
     } else if (st->screen == SCR_SENSORS) {
+        const bool enabled[7] = {st->en_radar, st->en_imu, st->en_env, st->en_mag,
+                                 st->en_mic, st->en_wifi, st->en_ble};
+        const bool available[7] = {st->radar_stream_ok, st->imu_ok, st->climate_valid,
+                                   st->mag_ok, true, st->wifi_init_ok, st->ble_init_ok};
         uint8_t sens_mask = 0U;
-        if (st->radar_stream_ok) sens_mask |= (1U << 0);
-        if (st->imu_ok)          sens_mask |= (1U << 1);
-        sens_mask |= (1U << 2);
-        if (st->mag_ok)          sens_mask |= (1U << 3);
-        sens_mask |= (1U << 4);
-        if (st->wifi_init_ok)    sens_mask |= (1U << 5);
-        if (st->ble_init_ok)     sens_mask |= (1U << 6);
+        for (int i=0; i<7; ++i)
+            if (enabled[i] && available[i]) sens_mask |= (uint8_t)(1U << i);
+
+        uint8_t sel = (st->sensor_menu_sel < 7U) ? st->sensor_menu_sel : 0U;
+        if (full || sel != c->prev_sensor_sel) {
+            for (int i = 0; i < 7; i++) {
+                int bx = (i < 4) ? 8 : 164;
+                int by = 30 + (i % 4) * 48;
+                if (!full && i != sel && i != c->prev_sensor_sel) continue;
+                uint16_t col = (i == (int)sel) ? t->primary : t->panel;
+                hud_fb_fill(work_fb, bx + 2, by + 6, 3, 30, col);
+                if (!full) hud_dirty_add(dirty, (uint16_t)(bx+2), (uint16_t)(by+6), 3U, 30U);
+            }
+            c->prev_sensor_sel = sel;
+        }
 
         if (full || sens_mask != c->prev_sens_mask || (c->tick_div % 5U) == 0U) {
-            const char *badges[7] = {
-                st->radar_stream_ok ? "LIVE" : "NO CONN",
-                st->imu_ok ? "LIVE" : "NO CONN",
-                "LIVE",
-                st->mag_ok ? "LIVE" : "NO CONN",
-                "LIVE",
-                st->wifi_init_ok ? "LIVE SCAN" : "NO CONN",
-                st->ble_init_ok ? "LIVE SCAN" : "NO CONN"
-            };
             for (int i = 0; i < 7; i++) {
                 int bx = (i < 4) ? 8 : 164;
                 int by = 30 + (i % 4) * 48;
                 bool ok = (((sens_mask >> i) & 1U) != 0U);
-                if (!full) hud_fb_copy_rect(static_fb, work_fb, (uint16_t)(bx + 6), (uint16_t)(by + 21), 136U, 15U);
+                if (!full) hud_fb_copy_rect(static_fb, work_fb, (uint16_t)(bx + 38), (uint16_t)(by + 21), 104U, 15U);
                 /* Status dot + badge on left */
-                hud_fb_fill(work_fb, bx + 8, by + 26, 4, 4, ok ? t->accent : t->warn);
-                hud_fb_text(work_fb, bx + 16, by + 24, badges[i], 1, ok ? t->accent : t->warn);
+                hud_fb_fill(work_fb, bx + 39, by + 26, 4, 4, ok ? t->accent : t->warn);
+                const char *badge = !enabled[i] ? "OFF" : !ok ? "WAIT" :
+                    i == SENS_MIC ? "PDM" : i >= SENS_WIFI ? "SCAN" : i == SENS_RADAR ? "SNR" : "LIVE";
+                hud_fb_text(work_fb,bx+48,by+25,badge,1,ok?t->primary:t->warn);
 
                 /* Right-aligned live metric readout */
                 size_t mp = 0U;
@@ -1366,20 +1663,20 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
                     mp = hud_str_append(buf, sizeof(buf), mp, "C");
                 } else if (i == 3 && st->mag_ok) {
                     mp = hud_fmt_fixed_append(buf, sizeof(buf), mp, st->mag_tot, 1U);
-                    mp = hud_str_append(buf, sizeof(buf), mp, "U");
+                    mp = hud_str_append(buf, sizeof(buf), mp, "UT");
                 } else if (i == 4) {
                     mp = hud_fmt_i32_append(buf, sizeof(buf), mp, (int32_t)st->mic_l, 1U, ' ');
                 } else if (i == 5 && st->wifi_init_ok) {
                     mp = hud_fmt_i32_append(buf, sizeof(buf), mp, (int32_t)st->wifi_ap_count, 1U, ' ');
-                    mp = hud_str_append(buf, sizeof(buf), mp, "AP");
+                    mp = hud_str_append(buf, sizeof(buf), mp, " AP");
                 } else if (i == 6 && st->ble_init_ok) {
                     mp = hud_fmt_i32_append(buf, sizeof(buf), mp, (int32_t)st->ble_dev_count, 1U, ' ');
-                    mp = hud_str_append(buf, sizeof(buf), mp, "DV");
+                    mp = hud_str_append(buf, sizeof(buf), mp, " DEV");
                 }
-                if (mp > 0U) {
-                    hud_fb_text(work_fb, bx + 140 - (int)mp * 6, by + 24, buf, 1, t->text_hi);
+                if (ok && mp > 0U && mp <= 10U) {
+                    hud_fb_text(work_fb, bx + 140 - (int)mp * 6, by + 25, buf, 1, t->text_hi);
                 }
-                if (!full) hud_dirty_add(dirty, (uint16_t)(bx + 6), (uint16_t)(by + 21), 136U, 15U);
+                if (!full) hud_dirty_add(dirty, (uint16_t)(bx + 38), (uint16_t)(by + 21), 104U, 15U);
             }
             c->prev_sens_mask = sens_mask;
         }
@@ -1435,15 +1732,15 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
             } else if (st->detail_id == SENS_ENV) {
                 /* 3-Card KPI Hero: TEMP | HUM | BARO (open corner-bracketed cards) */
                 hud_fb_cyber_panel(work_fb, 10, 30, 96, 82, 4, t->dim, t->bg, t->primary);
-                hud_fb_text(work_fb, 18, 35, "TEMP C", 1, t->accent);
+                hud_fb_text(work_fb, 18, 35, "TEMPERATURE", 1, t->accent);
                 size_t p = 0U;
                 p = hud_fmt_fixed_append(buf, sizeof(buf), p, st->temp_c, 1U);
                 (void)hud_str_append(buf, sizeof(buf), p, "C");
                 hud_fb_text(work_fb, 18, 54, buf, 2, t->text_hi);
-                hud_fb_seg_bar(work_fb, 18, 92, 80, 10, (int)st->env_pct, t->primary, t->dim);
+                hud_fb_text(work_fb,18,88,"SHT40",1,t->primary);
 
                 hud_fb_cyber_panel(work_fb, 112, 30, 96, 82, 4, t->dim, t->bg, t->accent);
-                hud_fb_text(work_fb, 120, 35, "HUM %", 1, t->primary);
+                hud_fb_text(work_fb, 120, 35, "HUMIDITY", 1, t->primary);
                 p = 0U;
                 p = hud_fmt_fixed_append(buf, sizeof(buf), p, st->hum_pct, 1U);
                 (void)hud_str_append(buf, sizeof(buf), p, "%");
@@ -1451,7 +1748,7 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
                 hud_fb_seg_bar(work_fb, 120, 92, 80, 10, (int)st->hum_pct, t->accent, t->dim);
 
                 hud_fb_cyber_panel(work_fb, 214, 30, 96, 82, 4, t->dim, t->bg, t->warn);
-                hud_fb_text(work_fb, 222, 35, "BARO HPA", 1, t->warn);
+                hud_fb_text(work_fb, 222, 35, "PRESSURE HPA", 1, t->warn);
                 p = 0U;
                 (void)hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)(st->press_hpa + 0.5f), 1U, ' ');
                 hud_fb_text(work_fb, 222, 54, buf, 2, t->text_hi);
@@ -1464,6 +1761,11 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
                 if (bpct < 10) bpct = 10;
                 if (bpct > 100) bpct = 100;
                 hud_fb_seg_bar(work_fb, 222, 92, 80, 10, bpct, t->warn, t->dim);
+                for (int i = 0; i < 3; ++i) {
+                    if (st->en_env && (i==2 ? st->pressure_valid : st->climate_valid)) continue;
+                    hud_fb_fill(work_fb,14+102*i,50,88,56,t->bg);
+                    hud_fb_text(work_fb,18+102*i,58,st->en_env ? "WAIT" : "OFF",2,t->text_muted);
+                }
             } else if (st->detail_id == SENS_RADAR) {
                 /* One-RX range/speed scope (cx=102, cy=124, R=84) + range spectrum + SNR */
                 const int rcx = 102, rcy = 124, R = 84;
@@ -1502,7 +1804,7 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
                         if (bin < 1) bin = 1;
                         if (bin > 16) bin = 16;
                         int bx = rcx;
-                        int by = rcy - (bin * 76) / 16;
+                        int by = rcy - (bin * 84) / 16;
                         hud_fb_line(work_fb, bx, by - 5, bx + 5, by, r_red);
                         hud_fb_line(work_fb, bx + 5, by, bx, by + 5, r_red);
                         hud_fb_line(work_fb, bx, by + 5, bx - 5, by, r_red);
@@ -1587,7 +1889,8 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
                     hud_fb_text(work_fb, 26, 68, "NO CONN", 1, t->warn);
                     hud_fb_text(work_fb, 110, 56, "COULD NOT CONNECT BMM350", 1, t->warn);
                 } else {
-                    int hdeg = (int)st->heading_deg - 90;
+                    int hdg_val = (int)(st->home_pose_valid ? st->path_yaw_deg : st->heading_deg);
+                    int hdeg = hdg_val - 90;
                     int nx = ccx + ((26 * hud_q15_cos(hdeg)) >> 15);
                     int ny = ccy + ((26 * hud_q15_sin(hdeg)) >> 15);
                     int bx = ccx - ((12 * hud_q15_cos(hdeg)) >> 15);
@@ -1618,8 +1921,8 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
                     (void)hud_str_append(buf, sizeof(buf), p, "UT");
                     hud_fb_text(work_fb, 118, 54, buf, 1, t->accent);
                     p = 0U;
-                    p = hud_str_append(buf, sizeof(buf), p, "HDG: ");
-                    p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->heading_deg, 1U, ' ');
+                    p = hud_str_append(buf, sizeof(buf), p, st->home_pose_valid ? "FUSED: " : "HDG: ");
+                    p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)hdg_val, 1U, ' ');
                     (void)hud_str_append(buf, sizeof(buf), p, " DEG");
                     hud_fb_text(work_fb, 118, 70, buf, 1, t->warn);
                     int bpct = (int)(st->mag_tot * 1.2f);
@@ -1740,17 +2043,21 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
                 hud_fb_text(work_fb, 12, 128, buf, 1, t->accent);
                 hud_fb_draw_auto_graph(work_fb, 10, 152, 300, 64, st->f_gyr[0], st->f_gyr[1], st->f_gyr[2], 3.0f, "GYR", "XYZ", t);
             } else if (st->detail_id == SENS_ENV) {
-                size_t p = 0U;
-                p = hud_str_append(buf, sizeof(buf), p, "BARO P:");
-                p = hud_fmt_fixed_append(buf, sizeof(buf), p, st->press_hpa, 2U);
-                p = hud_str_append(buf, sizeof(buf), p, "HPA ALT:");
-                p = hud_fmt_fixed_append(buf, sizeof(buf), p, st->alt_m, 1U);
-                (void)hud_str_append(buf, sizeof(buf), p, "M");
-                hud_fb_text(work_fb, 12, 128, buf, 1, t->accent);
-                hud_fb_draw_auto_graph(work_fb, 10, 152, 300, 64, st->f_prs, NULL, NULL, 0.3f, "BARO", "HPA", t);
+                if (!st->en_env || !st->pressure_valid) {
+                    hud_fb_text(work_fb,18,140,st->en_env ? "AWAITING PRESSURE SAMPLE" : "ENVIRONMENT DISABLED",1,t->text_muted);
+                } else {
+                    size_t p = 0U;
+                    p = hud_str_append(buf, sizeof(buf), p, "BARO P:");
+                    p = hud_fmt_fixed_append(buf, sizeof(buf), p, st->press_hpa, 2U);
+                    p = hud_str_append(buf, sizeof(buf), p, "HPA ALT:");
+                    p = hud_fmt_fixed_append(buf, sizeof(buf), p, st->alt_m, 1U);
+                    (void)hud_str_append(buf, sizeof(buf), p, "M");
+                    hud_fb_text(work_fb, 12, 128, buf, 1, t->accent);
+                    hud_fb_draw_auto_graph(work_fb, 10, 152, 300, 64, st->f_prs, NULL, NULL, 0.3f, "BARO", "HPA", t);
+                }
             } else if (st->detail_id == SENS_RADAR) {
                 if (!st->radar_stream_ok) {
-                    hud_fb_text(work_fb, 16, 164, "RADAR TARGET: OFFLINE", 1, t->warn);
+                    hud_fb_text(work_fb, 16, 164, "RADAR RETURN: OFFLINE", 1, t->warn);
                 } else {
                     /* Left: 2D Range-Time Waterfall (24 time cols x 16 range bins = 0.3M..5.2M) */
                     hud_fb_text(work_fb, 12, 128, "2D RANGE-TIME (M)", 1, t->accent);
@@ -1793,7 +2100,31 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
                     hud_fb_draw_auto_graph(work_fb, 10, 152, 300, 64, st->f_mag[0], st->f_mag[1], st->f_mag[2], 2.0f, "MAG", "XYZ", t);
                 }
             } else if (st->detail_id == SENS_MIC) {
-                hud_fb_text(work_fb, 12, 128, "STEREO AUDIO AMPLITUDE", 1, t->accent);
+                static const char * const ml_lbl[4] = { "UNL", "DRONE", "SAFE", "WATER" };
+                static const char * const cls_ch[4] = { "U", "D", "S", "W" };
+                uint8_t mlc = (uint8_t)(st->ml_class & 3U);
+                uint16_t ml_col = (mlc == 1U) ? t->danger : ((mlc == 3U) ? t->accent : t->primary);
+                size_t p = 0U;
+                p = hud_str_append(buf, sizeof(buf), p, "U55:");
+                p = hud_str_append(buf, sizeof(buf), p, ml_lbl[mlc]);
+                p = hud_str_append(buf, sizeof(buf), p, " ");
+                p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->ml_conf_pct, 1U, ' ');
+                p = hud_str_append(buf, sizeof(buf), p, "% W:");
+                p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->ac_whits_3s, 1U, ' ');
+                p = hud_str_append(buf, sizeof(buf), p, "/");
+                p = hud_fmt_i32_append(buf,sizeof(buf),p,st->tuning.v[KT_WHITS],1,' ');
+                p = hud_str_append(buf,sizeof(buf),p," D:");
+                p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->ac_dhits_3s, 1U, ' ');
+                p = hud_str_append(buf,sizeof(buf),p,"/");
+                (void)hud_fmt_i32_append(buf,sizeof(buf),p,st->tuning.v[KT_DHITS],1,' ');
+                hud_fb_text(work_fb, 12, 127, buf, 1, ml_col);
+                for (int ci = 0; ci < 4; ci++) {
+                    int bx = 12 + ci * 76;
+                    uint8_t pv = (st->ac_p[ci] > 100U) ? 100U : st->ac_p[ci];
+                    uint16_t bc = (ci == 1) ? t->danger : ((ci == 3) ? t->accent : ((ci == 2) ? t->primary : t->dim));
+                    hud_fb_text(work_fb, bx, 139, cls_ch[ci], 1, bc);
+                    hud_fb_seg_bar(work_fb, bx + 9, 139, 54, 7, (int)pv, bc, t->dim);
+                }
                 hud_fb_draw_auto_graph(work_fb, 10, 152, 300, 64, st->f_mic[0], st->f_mic[1], NULL, 100.0f, "ENV", "L/R", t);
             } else if (st->detail_id == SENS_WIFI) {
                 if (!st->wifi_init_ok) {
@@ -1823,6 +2154,98 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
             if (!full) hud_dirty_add(dirty, 8U, 126U, 304U, 94U);
             }
         }
+    } else if (st->screen==SCR_LAMP) {
+        if (full) {
+            static const uint16_t lamp[5]={0xFFFF,0xFC00,0x07FF,0xFFFF,0xF800};
+            hud_fb_fill(work_fb,0,0,HUD_W,HUD_H,lamp[st->flashlight_mode%5U]);
+            hud_fb_text(work_fb,70,221,"SCREEN LAMP // TAP TO RETURN",1,0x0000U);
+        }
+    } else if (st->screen == SCR_LOG) {
+        if (full || c->prev_revision != st->log_revision || c->prev_page != st->log_page ||
+            c->prev_selected != st->log_selected ||
+            c->prev_log_tab != (uint8_t)(st->log_tab & 3U) ||
+            c->prev_listening != st->voice_listening) {
+            static const char * const tab_lbl[4] = { "WARN", "VOICE", "SYS", "SENS" };
+            static const int tab_x[4] = { 4, 82, 160, 238 };
+            static const int tab_w[4] = { 74, 74, 74, 78 };
+            uint8_t tab_pct[4] = { st->log_used_w, st->log_used_v, st->log_used_y, st->log_used_s };
+            uint8_t cur_tab = (uint8_t)(st->log_tab & 3U);
+            if (!full) {
+                hud_fb_copy_rect(static_fb, work_fb, 4, 25, 312, 20);
+                hud_fb_copy_rect(static_fb, work_fb, 4, 48, 312, 147);
+                hud_fb_copy_rect(static_fb, work_fb, 84, 198, 152, 20);
+            }
+            for (int tb = 0; tb < 4; tb++) {
+                bool act = (cur_tab == (uint8_t)tb);
+                hud_fb_cyber_panel(work_fb, tab_x[tb], 26, tab_w[tb], 18, 3,
+                                   act ? t->warn : t->dim,
+                                   act ? hud_rgb565_scale_pct(t->primary, 24U) : t->panel,
+                                   act ? t->text_hi : t->dim);
+                size_t tp = hud_str_append(buf, sizeof(buf), 0U, tab_lbl[tb]);
+                tp = hud_str_append(buf, sizeof(buf), tp, " ");
+                tp = hud_fmt_i32_append(buf, sizeof(buf), tp, (int32_t)tab_pct[tb], 1U, ' ');
+                (void)hud_str_append(buf, sizeof(buf), tp, "%");
+                hud_fb_text(work_fb, tab_x[tb] + 7, 32, buf, 1, act ? t->text_hi : t->text_muted);
+            }
+            if (!st->incident_count) {
+                hud_fb_text(work_fb, 76, 102, "NO RECORDS IN THIS SET", 1, t->primary);
+                hud_fb_text(work_fb, 68, 120, st->en_log ? "DATA LOGS AUTOMATICALLY" : "RAW SENSOR LOG DISABLED", 1, t->text_muted);
+            }
+            for (unsigned i = 0U; i < 5U && st->log_page * 5U + i < st->incident_count; ++i) {
+                int y = 48 + (int)i * 29;
+                uint16_t ink = (st->log_rows[i].peak >= 80U) ? t->warn : t->primary;
+                bool selected = (st->log_selected == (uint8_t)(i + 1U));
+                hud_fb_cyber_panel(work_fb, 4, y, 312, 27, 3, selected ? t->accent : t->dim,
+                    selected ? hud_rgb565_scale_pct(t->accent, 20U) : t->panel, ink);
+                hud_fb_fill(work_fb, 8, y + 6, 2, 15, ink);
+                if (cur_tab == 3U) {
+                    size_t p = hud_str_append(buf, sizeof(buf), 0U, "#");
+                    (void)hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)(st->log_rows[i].time % 100000U), 1U, ' ');
+                } else {
+                    uint32_t sec = st->log_rows[i].time;
+                    size_t p = hud_fmt_i32_append(buf, sizeof(buf), 0U, (int)((sec / 3600U) % 100U), 2, '0');
+                    p = hud_str_append(buf, sizeof(buf), p, ":");
+                    p = hud_fmt_i32_append(buf, sizeof(buf), p, (int)((sec / 60U) % 60U), 2, '0');
+                    p = hud_str_append(buf, sizeof(buf), p, ":");
+                    (void)hud_fmt_i32_append(buf, sizeof(buf), p, (int)(sec % 60U), 2, '0');
+                }
+                hud_fb_text(work_fb, 14, y + 10, buf, 1, t->accent);
+                hud_fb_text(work_fb, 76, y + 10, st->log_rows[i].tag ? st->log_rows[i].tag : "--", 1, t->text_hi);
+                hud_fmt_i32_append(buf, sizeof(buf), 0U, st->log_rows[i].hits, 1, ' ');
+                hud_fb_text(work_fb, 192, y + 10, buf, 1, t->text_hi);
+                hud_fmt_i32_append(buf, sizeof(buf), 0U, st->log_rows[i].peak, 3, ' ');
+                hud_fb_text(work_fb, 228, y + 10, buf, 1, ink);
+                for (unsigned j = 0U; j < 10U; j++) {
+                    hud_fb_fill(work_fb, 253 + (int)j * 5, y + 10, 3, 8,
+                                (j * 10U < st->log_rows[i].peak) ? ink : t->dim);
+                }
+            }
+            size_t p = hud_str_append(buf, sizeof(buf), 0U, "PG ");
+            p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)(st->log_page + 1U), 1, ' ');
+            p = hud_str_append(buf, sizeof(buf), p, "/");
+            p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)(st->incident_count ? (st->incident_count + 4U) / 5U : 1U), 1, ' ');
+            p = hud_str_append(buf, sizeof(buf), p, "  N=");
+            (void)hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)(st->incident_total % 100000U), 1, ' ');
+            hud_fb_text(work_fb, 94, 204, buf, 1, t->accent);
+            c->prev_revision = st->log_revision;
+            c->prev_page = st->log_page;
+            c->prev_selected = st->log_selected;
+            c->prev_log_tab = cur_tab;
+            c->prev_listening = st->voice_listening;
+            if (!full) {
+                hud_dirty_add(dirty, 4U, 25U, 312U, 20U);
+                hud_dirty_add(dirty, 4U, 48U, 312U, 147U);
+                hud_dirty_add(dirty, 84U, 198U, 152U, 20U);
+            }
+        }
+    } else if (st->screen == SCR_TUNE || st->screen == SCR_RADIO) {
+        if (full || c->prev_panel != st->panel_revision) {
+            if (!full) hud_fb_copy_rect(static_fb,work_fb,0,0,320,220);
+            if (st->screen==SCR_TUNE) kt_draw(work_fb,st,t);
+            else kh_draw(work_fb,st,t);
+            if (!full) hud_dirty_add(dirty,0,0,320,220);
+            c->prev_panel=st->panel_revision;
+        }
     } else if (st->screen == SCR_SETTINGS) {
         if (full || (c->tick_div % 4U) == 0U) {
             if (!full) hud_fb_copy_rect(static_fb, work_fb, 174U, 2U, 144U, 21U);
@@ -1837,10 +2260,10 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
 
             if (!full) hud_fb_copy_rect(static_fb, work_fb, 4U, 26U, 312U, 192U);
             if (st->settings_tab == 0U) {
-                static const char * const lay_n[3] = { "CYBER", "COMPACT", "TACTIC" };
+                static const char * const lay_n[3] = { "CYBER", "COMPACT", "CONTAIN" };
                 const char *lbl[8] = {
-                    "ANOM", "VOICE", "SPEECH", "TACTIL",
-                    "VOL",  "BRIGHT", "LAYOUT", "SCREEN"
+                    "ALERT", "VOICE INPUT", "SPEAKER", "TACTILE",
+                    "VOLUME", "BRIGHT", "LAYOUT", "SCREEN"
                 };
                 const bool on[4] = { st->anom_en, st->va_en, !st->muted, st->tactile_en };
                 for (int i = 0; i < 8; i++) {
@@ -1854,7 +2277,7 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
                     hud_fb_text(work_fb, bx + 8, by + 15, lbl[i], 1, t->text_hi);
                     if (i == 0) {
                         hud_fb_fill(work_fb, bx + 44, by + 12, 32, 16, act ? t->primary : t->dim);
-                        hud_fb_text(work_fb, bx + 50, by + 16, act ? "ON" : "OF", 1, act ? t->bg : t->warn);
+                        hud_fb_text(work_fb, bx + 50, by + 16, act ? "ON" : "OFF", 1, act ? t->bg : t->warn);
                         hud_fb_cyber_panel(work_fb, bx + 80, by + 10, 62, 20, 3, t->accent, t->panel, t->warn);
                         size_t tp = 0U;
                         tp = hud_str_append(buf, sizeof(buf), tp, "T:");
@@ -1905,18 +2328,162 @@ static inline void hud_render_dynamic(const hud_state_t *st, const uint16_t *sta
                 }
             }
             if (!full) hud_dirty_add(dirty, 4U, 26U, 312U, 192U);
+        }
+    } else if (st->screen == SCR_FLASHLIGHT) {
+        if (full || st->flashlight_mode != c->prev_flashlight_mode) {
+            if (!full) hud_fb_copy_rect(static_fb, work_fb, 4U, 28U, 312U, 188U);
+            static const char * const m_names[5] = {
+                "OFF", "AMBER", "CYAN", "WHITE", "RED"
+            };
+            static const uint16_t bx[5] = { 8U, 112U, 216U, 8U, 164U };
+            static const uint16_t by[5] = { 30U, 30U, 30U, 94U, 94U };
+            static const uint16_t bw[5] = { 96U, 96U, 96U, 148U, 148U };
+            const uint16_t bh = 56U;
+            uint8_t cur_fl = st->flashlight_mode % 5U;
 
-            hud_fb_fill(work_fb, 6, 223, 308, 13, t->bg);
+            for (uint8_t m = 0U; m < 5U; m++) {
+                bool act = (cur_fl == m);
+                static const uint16_t palette[5]={0,0xFC00,0x07FF,0xFFFF,0xF800};
+                uint16_t brd = m ? palette[m] : t->dim;
+                uint16_t fill = m ? hud_rgb565_scale_pct(brd,18U) : t->panel;
+                uint16_t fg = act ? ((m == 0U) ? t->warn : 0xFFFFU) : t->primary;
+                hud_fb_cyber_panel(work_fb, (int)bx[m], (int)by[m], (int)bw[m], (int)bh, 5, brd, fill,
+                                   act ? t->warn : t->accent);
+                int tx = (int)bx[m] + ((int)bw[m] - (int)strlen(m_names[m]) * 6) / 2;
+                hud_fb_text(work_fb, tx, (int)by[m] + 24, m_names[m], 1, fg);
+                if (act) {
+                    hud_fb_fill(work_fb, (int)bx[m] + 8, (int)by[m] + 44, (int)bw[m] - 16, 4, brd);
+                }
+            }
+
+            hud_fb_cyber_panel(work_fb,8,158,304,56,4,t->primary,t->panel,t->accent);
+            hud_fb_text(work_fb,22,172,"SELECT A STEADY LIGHT",1,t->text_hi);
+            hud_fb_text(work_fb,22,190,"TAP THE LIT SCREEN TO RETURN",1,t->primary);
+            if (!full) hud_dirty_add(dirty, 4U, 28U, 312U, 188U);
+            c->prev_flashlight_mode = st->flashlight_mode;
+            c->prev_warn_level = st->warn_level;
+            c->prev_risk_pct = st->containment_risk_pct;
+        }
+    } else if (st->screen == SCR_WARNING) {
+        if (full || (c->tick_div % 3U) == 0U) {
+            if (!full) {
+                hud_fb_copy_rect(static_fb, work_fb, 104U, 54U, 196U, 102U);
+                hud_fb_copy_rect(static_fb, work_fb, 14U, 120U, 80U, 34U);
+            }
+            bool blink = ((st->anim_phase & 4U) != 0U);
+            uint16_t brd = blink ? t->danger : t->warn;
+            /* Animated scan bar under emblem */
+            int sweep_x = 18 + (int)((st->anim_phase * 5U) % 52U);
+            hud_fb_fill(work_fb, 18, 122, 72, 4, t->dim);
+            hud_fb_fill(work_fb, sweep_x, 122, 20, 4, brd);
+            hud_fb_text(work_fb, 20, 132, st->warn_level >= 2U ? "  CRITICAL" : "ALERT ACTIVE", 1, brd);
+
+            const char *wt = st->warn_title[0] ? st->warn_title : "ANOMALY DETECTED";
+            hud_fb_text(work_fb,108,55,wt,strlen(wt)<=16U?2:1,0xFFFFU);
+
             size_t p = 0U;
-            p = hud_str_append(buf, sizeof(buf), p, "LOG:");
-            p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->log_used_pct, 2U, ' ');
-            p = hud_str_append(buf, sizeof(buf), p, "%  ANOM:");
-            p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->anom_score, 2U, ' ');
-            p = hud_str_append(buf, sizeof(buf), p, "%  THR:");
-            p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->anom_thresh, 2U, ' ');
+            p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)st->warn_score_val, 2U, ' ');
             (void)hud_str_append(buf, sizeof(buf), p, "%");
-            hud_fb_text(work_fb, 12, 226, buf, 1, t->accent);
-            if (!full) hud_dirty_add(dirty, 6U, 223U, 308U, 13U);
+            hud_fb_text(work_fb, 266, 80, buf, 1, t->warn);
+            hud_fb_seg_bar(work_fb, 108, 93, 184, 10, (int)st->warn_score_val, brd, t->dim);
+
+            p = 0U;
+            p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)(st->warn_hits_3s), 2U, ' ');
+            (void)hud_str_append(buf, sizeof(buf), p, st->warn_hits_3s==1U ? " HIT / 3 SEC" : " HITS / 3 SEC");
+            hud_fb_text(work_fb, 108, 128, buf, 1, 0xFFFFU);
+            hud_fb_text(work_fb,108,144,"OK / TAP TO ACKNOWLEDGE",1,t->text_hi);
+            bool radar = strcmp(wt,"RADAR MOTION")==0;
+            bool water = strcmp(wt,"WATER AUDIO")==0;
+            bool drone = strcmp(wt,"DRONE AUDIO")==0;
+            bool field = strcmp(wt,"MAGNETIC SPIKE")==0;
+            const char *code = radar ? "RED / X2" : water ? "BLUE / LONG" :
+                drone ? "PURPLE / X3" : field ? "CYAN SPLIT" :
+                strcmp(wt,"SUDDEN MOTION")==0 ? "AMBER / X1" : "WHITE / X2";
+            uint16_t hue = radar ? 0xF924U : water ? 0x34FFU : drone ? 0xC31FU :
+                           field ? 0x07FFU : strcmp(wt,"SUDDEN MOTION")==0 ? 0xFD60U : 0xFFFFU;
+            hud_fb_fill(work_fb,18,144,5,7,hue);
+            hud_fb_text(work_fb,26,144,code,1,hue);
+            if (!full) {
+                hud_dirty_add(dirty, 104U, 54U, 196U, 102U);
+                hud_dirty_add(dirty, 14U, 120U, 80U, 34U);
+            }
+        }
+    } else if (st->screen == SCR_CPU) {
+        if (full || (c->tick_div % 5U) == 0U) {
+            if (!full) hud_fb_copy_rect(static_fb, work_fb, 8U, 30U, 304U, 184U);
+            uint8_t m33 = (st->m33_load_pct > 100U) ? 100U : st->m33_load_pct;
+            uint8_t m55 = (st->m55_load_pct > 100U) ? 100U : st->m55_load_pct;
+
+            size_t p = 0U;
+            p = hud_str_append(buf, sizeof(buf), p, "CM33_NS: ");
+            p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)m33, 2U, ' ');
+            (void)hud_str_append(buf, sizeof(buf), p, "%");
+            hud_fb_text(work_fb, 14, 38, buf, 1, t->text_hi);
+
+            static const char * const m33_lbl[4] = { "TFT SPI/HUD", "60G RADAR", "WIFI/BLE", "PDM/I2C/IO" };
+            int m33_sub[4] = {
+                st->screen_off ? 2 : (int)(m33 * 55 / 100),
+                st->en_radar ? (int)(m33 * 22 / 100) : 0,
+                (st->en_wifi || st->en_ble) ? (int)(m33 * 13 / 100) : 0,
+                (int)(m33 * 10 / 100)
+            };
+            for (int i = 0; i < 4; i++) {
+                int y = 60 + i * 36;
+                p = 0U;
+                p = hud_str_append(buf, sizeof(buf), p, m33_lbl[i]);
+                p = hud_str_append(buf, sizeof(buf), p, " ");
+                p = hud_fmt_i32_append(buf, sizeof(buf), p, m33_sub[i], 2U, ' ');
+                (void)hud_str_append(buf, sizeof(buf), p, "%");
+                hud_fb_text(work_fb, 14, y, buf, 1, t->primary);
+                hud_fb_seg_bar(work_fb, 14, y + 12, 134, 8, (m33_sub[i] * 100) / (m33 > 0 ? m33 : 1), t->primary, t->dim);
+            }
+
+            p = 0U;
+            p = hud_str_append(buf, sizeof(buf), p, "CM55+U55: ");
+            p = hud_fmt_i32_append(buf, sizeof(buf), p, (int32_t)m55, 2U, ' ');
+            (void)hud_str_append(buf, sizeof(buf), p, "%");
+            hud_fb_text(work_fb, 172, 38, buf, 1, t->text_hi);
+
+            static const char * const m55_lbl[4] = { "VOICE AI", "ACOUSTIC ML", "ESPEAK TTS", "ORB+FUSION" };
+            int m55_sub[4] = {
+                st->va_en ? (int)(m55 * 40 / 100) : 0,
+                st->en_mic ? (int)(m55 * 28 / 100) : 0,
+                st->muted ? 0 : (int)(m55 * 12 / 100),
+                (int)(m55 * 20 / 100)
+            };
+            for (int i = 0; i < 4; i++) {
+                int y = 60 + i * 36;
+                p = 0U;
+                p = hud_str_append(buf, sizeof(buf), p, m55_lbl[i]);
+                p = hud_str_append(buf, sizeof(buf), p, " ");
+                p = hud_fmt_i32_append(buf, sizeof(buf), p, m55_sub[i], 2U, ' ');
+                (void)hud_str_append(buf, sizeof(buf), p, "%");
+                hud_fb_text(work_fb, 172, y, buf, 1, t->accent);
+                hud_fb_seg_bar(work_fb, 172, y + 12, 134, 8, (m55_sub[i] * 100) / (m55 > 0 ? m55 : 1), t->accent, t->dim);
+            }
+            if (!full) hud_dirty_add(dirty, 8U, 30U, 304U, 184U);
+        }
+    }
+
+    /* Persistent Global Voice Assistant / Toast notification bar across ALL secondary screens */
+    if (st->screen != SCR_MAIN && st->screen != SCR_LAMP) {
+        bool g_toast = (st->toast_ticks > 0U) || st->voice_listening;
+        const char *g_msg = st->voice_listening ? "KEPLER: LISTENING..." :
+                            (st->toast_ticks > 0U) ? st->toast_msg :
+                            (st->va_en && st->en_mic ? "KEPLER // VOICE READY" : "KEPLER // VOICE OFF");
+        bool g_changed = full || (g_toast != c->prev_toast_active) ||
+                         (strncmp(c->prev_toast_msg, g_msg, sizeof(c->prev_toast_msg)) != 0);
+        if (g_changed) {
+            uint16_t brd = st->voice_listening ? t->accent : (g_toast ? t->warn : t->dim);
+            uint16_t bgc = st->voice_listening ? hud_rgb565_scale_pct(t->accent, 22U) :
+                           (g_toast ? hud_rgb565_scale_pct(t->warn, 16U) : t->panel);
+            hud_fb_fill(work_fb, 6, 223, 308, 14, bgc);
+            hud_fb_box(work_fb, 6, 223, 308, 14, brd);
+            hud_fb_fill(work_fb, 10, 227, 4, 6, st->voice_listening ? t->accent : (g_toast ? t->warn : t->primary));
+            hud_fb_text(work_fb, 18, 226, g_msg, 1, g_toast ? 0xFFFFU : t->text_muted);
+            (void)hud_str_append(c->prev_toast_msg, sizeof(c->prev_toast_msg), 0U, g_msg);
+            if (!full) hud_dirty_add(dirty, 6U, 223U, 308U, 14U);
+            c->prev_toast_active = g_toast;
         }
     }
 

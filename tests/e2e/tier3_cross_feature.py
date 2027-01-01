@@ -1,11 +1,12 @@
 """Tier 3 — Cross-Feature & Touch Coverage verification.
 
 Checks:
-- T3.1: 3-theme palette differentiation (Matrix Green, Neon Synth, Tactical Amber)
-- T3.2: 9-screen & 4-wave-source distinctiveness + domain-widget ROIs
+- T3.1: 3-theme palette differentiation (Matrix Green, Neon Synth, Containment Amber)
+- T3.2: 9-screen (+ optional SCR_FLASHLIGHT) & 4-wave-source distinctiveness + domain-widget ROIs
         (SENS_RADAR polar scope, SENS_MIC 11-band EQ, SENS_MAG compass, SENS_ENV 3-card hero)
 - T3.3: proj_cm33_ns/main.c touch hitbox parser, bounds, zero overlap, required hitboxes
-        (incl. SCR_DETAIL < PREV / NEXT >), and visual centroid alignment
+        (SCR_MAIN SPEC.md §3.2 FL/MUTE/PATH MAP/SCAN/SENSOR MENU/SET/THEME/wave_2x2,
+         SCR_SENSORS, SCR_DETAIL < PREV / NEXT >, SCR_FLASHLIGHT), and visual centroid alignment
 """
 
 from __future__ import annotations
@@ -161,7 +162,7 @@ def check_t3_1_themes(theme_frames: dict[int, np.ndarray]) -> CheckResult:
             amber = int(np.sum((r > 140) & (g > 90) & (b < 90)))
             ice = int(np.sum((b > 140) & (g > 120)))
             if amber < 40 and ice < 40:
-                failures.append(f"T2 Tactical Amber lacks gold/ice-cyan bright accents (amber={amber}, ice={ice})")
+                failures.append(f"T2 Containment Amber lacks gold/ice-cyan bright accents (amber={amber}, ice={ice})")
 
         # >= 2 distinct bright accent clusters
         quant = (bright_px >> 4) << 4
@@ -185,7 +186,7 @@ def check_t3_1_themes(theme_frames: dict[int, np.ndarray]) -> CheckResult:
         "T3.1",
         "3-Theme Palette Differentiation",
         "PASS",
-        "All 3 themes (Matrix Green, Neon Synth, Tactical Amber) differ >=25% and pass chromatic & accent checks",
+        "All 3 themes (Matrix Green, Neon Synth, Containment Amber) differ >=25% and pass chromatic & accent checks",
     )
 
 
@@ -279,6 +280,28 @@ def check_t3_2_screens_and_widgets(
                 in_c = False
         if cards < 3:
             failures.append(f"SENS_ENV top row detected {cards} separated KPI cards (<3)")
+
+    # Optional SCR_FLASHLIGHT capture verification
+    if "scr_flashlight" in screen_frames:
+        fl_rgb = screen_frames["scr_flashlight"]
+        for sk in SCREEN_KEYS:
+            if sk in screen_frames:
+                pct, _ = _diff_stats(fl_rgb, screen_frames[sk])
+                if pct < 0.08:
+                    failures.append(f"scr_flashlight vs {sk} diff={pct:.1%} (<8%)")
+        fl_base = analyze_frame_base(fl_rgb)
+        fl_rois = {
+            "mode_0": (8, 30, 96, 56),
+            "mode_1": (112, 30, 96, 56),
+            "mode_2": (216, 30, 96, 56),
+            "mode_3": (8, 94, 148, 56),
+            "mode_4": (164, 94, 148, 56),
+            "status_card": (8, 158, 304, 56),
+        }
+        for rname, (rx, ry, rw, rh) in fl_rois.items():
+            fg_r = float(np.mean(fl_base["fg_mask"][ry : ry + rh, rx : rx + rw]))
+            if fg_r < 0.03:
+                failures.append(f"SCR_FLASHLIGHT[{rname}]: fg_ratio={fg_r:.2%} (<3%)")
 
     # 4 wave sources
     if wave_frames:
@@ -392,13 +415,35 @@ def _parse_if_chain(block: str) -> list[tuple[str, str]]:
     return items
 
 
+def _parse_int_array(block: str, var_name: str) -> Optional[list[int]]:
+    m = re.search(rf"\b{re.escape(var_name)}\s*\[\s*\d*\s*\]\s*=\s*\{{([^}}]+)\}}", block)
+    if not m:
+        return None
+    vals = [int(x) for x in re.findall(r"\b(\d+)[uUlL]*\b", m.group(1))]
+    return vals if vals else None
+
+
+def _parse_flashlight_mode_idx(body: str) -> Optional[int]:
+    mode_map = {"FL_OFF": 0, "FL_LOW": 1, "FL_MED": 2, "FL_HIGH": 3, "FL_STROBE": 4}
+    for tok, idx in mode_map.items():
+        if re.search(rf"\b{tok}\b", body):
+            return idx
+    m = re.search(r"flashlight_mode\s*=\s*(?:\([^)]+\)\s*)?(\d+)[uUlL]*\b", body)
+    if m:
+        val = int(m.group(1))
+        if 0 <= val <= 4:
+            return val
+    return None
+
+
 def parse_touch_hitboxes(main_c_text: str) -> dict[str, dict[str, tuple[int, int, int, int]]]:
-    """Parse SCR_MAIN, SCR_SENSORS, and SCR_DETAIL touch hitboxes from main.c."""
+    """Parse SCR_MAIN, SCR_SENSORS, SCR_DETAIL, and SCR_FLASHLIGHT touch hitboxes from main.c."""
     clean = strip_c_comments(main_c_text)
     parsed: dict[str, dict[str, tuple[int, int, int, int]]] = {
         "SCR_MAIN": {},
         "SCR_SENSORS": {},
         "SCR_DETAIL": {},
+        "SCR_FLASHLIGHT": {},
     }
 
     # Find touch dispatch block starting at SCR_MAIN
@@ -415,13 +460,19 @@ def parse_touch_hitboxes(main_c_text: str) -> dict[str, dict[str, tuple[int, int
             if "tx" not in cond and "ty" not in cond:
                 continue
             rect = _extract_rect_from_cond(cond)
-            if "theme_id" in body:
+            if "SCR_SETTINGS" in body:
+                parsed["SCR_MAIN"]["set"] = rect
+            elif "theme_id" in body:
                 parsed["SCR_MAIN"]["theme"] = rect
                 prev_theme_y1 = rect[3]
             elif "SCR_SENSORS" in body:
                 parsed["SCR_MAIN"]["sensor_menu"] = rect
+            elif "SCR_FLASHLIGHT" in body or "flashlight_mode" in body or "fl_mode" in body:
+                parsed["SCR_MAIN"]["fl"] = rect
             elif "ACTIVE SCAN" in body or "radar_init_live" in body:
                 parsed["SCR_MAIN"]["scan"] = rect
+            elif "SENS_MAG" in body or "path_map_mode" in body:
+                parsed["SCR_MAIN"]["path_map"] = rect
             elif "muted" in body:
                 parsed["SCR_MAIN"]["mute"] = rect
             elif "wave_src" in body:
@@ -429,8 +480,10 @@ def parse_touch_hitboxes(main_c_text: str) -> dict[str, dict[str, tuple[int, int
                 if prev_theme_y1 is not None and rect[1] == prev_theme_y1:
                     rect = (rect[0], rect[1] + 1, rect[2], rect[3])
                 parsed["SCR_MAIN"]["wave_2x2"] = rect
+            elif "warn_ack" in body or "alert_ack" in body:
+                parsed["SCR_MAIN"]["ack"] = rect
 
-    # Search forward from m_main for SCR_SENSORS and SCR_DETAIL
+    # Search forward from m_main for SCR_SENSORS, SCR_DETAIL, and SCR_FLASHLIGHT
     tail = clean[m_main.start() :]
     m_sens = re.search(r"\belse\s+if\s*\(\s*(?:g_st\.)?screen\s*==\s*SCR_SENSORS\s*\)\s*\{", tail)
     if m_sens:
@@ -495,6 +548,52 @@ def parse_touch_hitboxes(main_c_text: str) -> dict[str, dict[str, tuple[int, int
                 ):
                     parsed["SCR_DETAIL"]["next"] = rect
 
+    m_fl = re.search(r"\belse\s+if\s*\(\s*(?:g_st\.)?screen\s*==\s*SCR_FLASHLIGHT\s*\)\s*\{", tail)
+    if m_fl:
+        fb_open = m_fl.end() - 1
+        fb_close = _find_matching_brace(tail, fb_open)
+        if fb_close > 0:
+            fl_block = tail[fb_open + 1 : fb_close]
+            for cond, body in _parse_if_chain(fl_block):
+                if "tx" not in cond and "ty" not in cond:
+                    continue
+                rect = _extract_rect_from_cond(cond)
+                if "SCR_MAIN" in body or "SCR_SETTINGS" in body or "prev_screen" in body:
+                    parsed["SCR_FLASHLIGHT"]["back"] = rect
+                    continue
+                midx = _parse_flashlight_mode_idx(body)
+                if midx is not None and "if (" not in body:
+                    parsed["SCR_FLASHLIGHT"][f"mode_{midx}"] = rect
+                else:
+                    # Handle nested row -> column sub-conditions
+                    for sub_cond, sub_body in _parse_if_chain(body):
+                        sub_rect = _extract_rect_from_cond(sub_cond)
+                        comb = (
+                            max(rect[0], sub_rect[0]),
+                            max(rect[1], sub_rect[1]),
+                            min(rect[2], sub_rect[2]),
+                            min(rect[3], sub_rect[3]),
+                        )
+                        smidx = _parse_flashlight_mode_idx(sub_body)
+                        if smidx is not None:
+                            parsed["SCR_FLASHLIGHT"][f"mode_{smidx}"] = comb
+
+            # Handle array/loop-driven mode buttons (bx[5], by[5], bw[5], bh)
+            if not any(k.startswith("mode_") for k in parsed["SCR_FLASHLIGHT"]):
+                bx = _parse_int_array(fl_block, "bx")
+                by = _parse_int_array(fl_block, "by")
+                bw = _parse_int_array(fl_block, "bw")
+                m_bh = re.search(r"\bbh\s*=\s*(\d+)[uUlL]*", fl_block)
+                bh = int(m_bh.group(1)) if m_bh else 56
+                if bx and by and bw and min(len(bx), len(by), len(bw)) >= 5:
+                    for m in range(5):
+                        parsed["SCR_FLASHLIGHT"][f"mode_{m}"] = (
+                            bx[m],
+                            by[m],
+                            bx[m] + bw[m] - 1,
+                            by[m] + bh - 1,
+                        )
+
     return parsed
 
 
@@ -515,14 +614,29 @@ def check_t3_3_touch_hitboxes(
     if not main_c_path.exists():
         return CheckResult("Tier 3", "T3.3", "Touch Hitbox Coverage & Alignment", "FAIL", f"{main_c_path} missing")
 
-    parsed = parse_touch_hitboxes(main_c_path.read_text(encoding="utf-8", errors="ignore"))
+    raw_c = main_c_path.read_text(encoding="utf-8", errors="ignore")
+    clean_c = strip_c_comments(raw_c)
+    parsed = parse_touch_hitboxes(raw_c)
     failures: list[str] = []
 
-    required: dict[str, tuple[str, ...]] = {
-        "SCR_MAIN": ("theme", "sensor_menu", "scan", "mute", "wave_2x2"),
-        "SCR_SENSORS": ("home", "vol_minus", "vol_plus", "card_0", "card_1", "card_2", "card_3", "card_4", "card_5", "card_6"),
-        "SCR_DETAIL": ("list", "prev", "next"),
-    }
+    is_repo_main = main_c_path.resolve() == (REPO_ROOT / "proj_cm33_ns" / "main.c").resolve()
+    is_spec_v2 = is_repo_main or any(
+        tok in clean_c for tok in ("SCR_FLASHLIGHT", "SCR_SETTINGS", "flashlight_mode", "path_map_mode")
+    )
+
+    if is_spec_v2:
+        required: dict[str, tuple[str, ...]] = {
+            "SCR_MAIN": ("set", "theme", "sensor_menu", "fl", "mute", "scan", "path_map", "wave_2x2"),
+            "SCR_SENSORS": ("home", "vol_minus", "vol_plus", "card_0", "card_1", "card_2", "card_3", "card_4", "card_5", "card_6"),
+            "SCR_DETAIL": ("list", "prev", "next"),
+            "SCR_FLASHLIGHT": ("back", "mode_0", "mode_1", "mode_2", "mode_3", "mode_4"),
+        }
+    else:
+        required = {
+            "SCR_MAIN": ("theme", "sensor_menu", "scan", "mute", "wave_2x2"),
+            "SCR_SENSORS": ("home", "vol_minus", "vol_plus", "card_0", "card_1", "card_2", "card_3", "card_4", "card_5", "card_6"),
+            "SCR_DETAIL": ("list", "prev", "next"),
+        }
 
     total_boxes = 0
     for scr, req_names in required.items():
@@ -549,6 +663,27 @@ def check_t3_3_touch_hitboxes(
                 if area > 0:
                     failures.append(f"{scr}: '{items[i][0]}' overlaps '{items[j][0]}' by {area}px")
 
+    # SPEC.md §3.2 geometry checks for SCR_MAIN
+    if is_spec_v2:
+        main_boxes = parsed.get("SCR_MAIN", {})
+        spec_bounds: dict[str, tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]]] = {
+            "fl": ((2, 6), (52, 58), (140, 144), (159, 163)),
+            "mute": ((58, 62), (110, 114), (140, 144), (159, 163)),
+            "path_map": ((58, 62), (110, 114), (164, 168), (213, 219)),
+            "scan": ((2, 6), (52, 58), (164, 168), (213, 219)),
+            "sensor_menu": ((2, 6), (110, 114), (112, 122), (138, 141)),
+            "set": ((208, 216), (244, 249), (0, 5), (18, 26)),
+            "theme": ((246, 252), (315, 319), (0, 5), (18, 26)),
+            "wave_2x2": ((214, 218), (315, 319), (24, 26), (96, 100)),
+        }
+        for bname, (rx0, rx1, ry0, ry1) in spec_bounds.items():
+            if bname in main_boxes:
+                bx0, by0, bx1, by1 = main_boxes[bname]
+                if not (rx0[0] <= bx0 <= rx0[1] and rx1[0] <= bx1 <= rx1[1] and ry0[0] <= by0 <= ry0[1] and ry1[0] <= by1 <= ry1[1]):
+                    failures.append(
+                        f"SCR_MAIN.{bname}: hitbox ({bx0},{by0},{bx1},{by1}) mismatches SPEC §3.2 expected ranges"
+                    )
+
     # Visual centroid alignment when screen captures exist
     if screen_frames:
         scr_to_frame: dict[str, Optional[np.ndarray]] = {
@@ -558,6 +693,7 @@ def check_t3_3_touch_hitboxes(
                 (screen_frames[k] for k in SCREEN_KEYS if k.startswith("sens_") and k in screen_frames),
                 None,
             ),
+            "SCR_FLASHLIGHT": screen_frames.get("scr_flashlight"),
         }
         for scr, rgb in scr_to_frame.items():
             if rgb is None:
@@ -596,7 +732,9 @@ def check_t3_3_touch_hitboxes(
         "T3.3",
         "Touch Hitbox Coverage & Alignment",
         "PASS",
-        f"Verified {total_boxes} touch hitboxes across SCR_MAIN/SCR_SENSORS/SCR_DETAIL (bounds, 0 overlap, alignment)",
+        f"Verified {total_boxes} touch hitboxes across SCR_MAIN/SCR_SENSORS/SCR_DETAIL"
+        + ("/SCR_FLASHLIGHT" if "SCR_FLASHLIGHT" in required else "")
+        + " (bounds, 0 overlap, alignment)",
         {"hitboxes_parsed": total_boxes},
     )
 
@@ -622,6 +760,8 @@ def run_tier3(
         m_wv = re.search(r"wave_?(?:src_?)?([0-3])\b", name)
         if m_wv:
             wave_frames[int(m_wv.group(1))] = arr
+        if "flashlight" in name:
+            screen_frames.setdefault("scr_flashlight", arr)
         for sk in SCREEN_KEYS:
             short = sk.replace("scr_", "").replace("sens_", "")
             if sk in name or (f"_{short}" in name) or name == short or name.endswith(short):

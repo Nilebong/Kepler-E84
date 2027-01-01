@@ -21,6 +21,7 @@ typedef struct {
     int16_t ay_q8;
     uint8_t bands[11];
     uint32_t frame_tick;
+    uint8_t warn_level; /* 0=NOMINAL, 1=CAUTION, 2=CRITICAL */
 } orb_render_params_t;
 
 static const int16_t orb_q15_sin91[91] = {
@@ -82,17 +83,41 @@ static inline uint16_t orb_palette_le(uint8_t heat, uint8_t theme_id)
         return 0xFFF7U;
     }
     if (theme_id == 1U) {
-        if (heat < 55U)  return 0x1044U;
-        if (heat < 115U) return 0x02B2U;
-        if (heat < 180U) return 0x067FU;
-        if (heat < 225U) return 0x87FFU;
-        return 0xFFFFU;
+        if (heat < 55U)  return 0x1806U;
+        if (heat < 115U) return 0x4811U;
+        if (heat < 180U) return 0x801FU;
+        if (heat < 225U) return 0xBC7FU;
+        return 0xF6FFU;
     }
     if (heat < 55U)  return 0x0140U;
     if (heat < 115U) return 0x0380U;
     if (heat < 180U) return 0x07E0U;
     if (heat < 225U) return 0x9FF4U;
     return 0xEFFFU;
+}
+
+static inline uint16_t orb_palette_warn_le(uint8_t heat, uint8_t theme_id, uint8_t warn_level)
+{
+    if (heat < 10U) {
+        return 0x0000U;
+    }
+    if (warn_level >= 2U) {
+        /* Crimson-magenta containment alert plasma */
+        if (heat < 55U)  return 0x3004U;
+        if (heat < 115U) return 0x900AU;
+        if (heat < 180U) return 0xF80EU;
+        if (heat < 225U) return 0xFBBFU;
+        return 0xFFFFU;
+    }
+    if (warn_level == 1U) {
+        /* Amber caution plasma */
+        if (heat < 55U)  return 0x3060U;
+        if (heat < 115U) return 0x9180U;
+        if (heat < 180U) return 0xFD20U;
+        if (heat < 225U) return 0xFEE8U;
+        return 0xFFF7U;
+    }
+    return orb_palette_le(heat, theme_id);
 }
 
 static inline void orb_px_le(uint16_t *orb_fb, int x, int y, uint16_t col_le)
@@ -147,8 +172,12 @@ static inline void orb_render_frame(const orb_render_params_t *p, uint8_t *heat_
     int32_t sp = orb_q15_sin(pitch);
     int32_t cr = orb_q15_cos(roll);
     int32_t sr = orb_q15_sin(roll);
-    int pulse = (int)p->pulse + ((p->va_state != 0U) ? 2 : 0);
+    int pulse = (int)p->pulse + ((p->va_state != 0U) ? 2 : 0) + ((p->warn_level > 0U) ? ((int)p->warn_level * 2) : 0);
+    if (pulse > 14) {
+        pulse = 14;
+    }
     uint8_t theme_id = p->theme_id % 3U;
+    uint8_t warn_level = (p->warn_level > 2U) ? 2U : p->warn_level;
 
     for (int i = 0; i < 165; i++) {
         int sh = i % 3;
@@ -200,13 +229,22 @@ static inline void orb_render_frame(const orb_render_params_t *p, uint8_t *heat_
     for (uint32_t y = 0U; y < ORB_RENDER_H; y++) {
         for (uint32_t x = 0U; x < ORB_RENDER_W; x++) {
             uint8_t hval = heat_buf_88x84[y * ORB_RENDER_W + x];
-            orb_fb_88x84[y * ORB_RENDER_W + x] = orb_palette_le(hval, theme_id);
+            orb_fb_88x84[y * ORB_RENDER_W + x] = orb_palette_warn_le(hval, theme_id, warn_level);
         }
     }
 
-    uint16_t accent = (theme_id == 2U) ? 0xFFE0U : ((theme_id == 1U) ? 0xF81FU : 0x07E0U);
-    uint16_t dim    = (theme_id == 2U) ? 0x4100U : ((theme_id == 1U) ? 0x1148U : 0x1322U);
-    uint16_t core_c = (theme_id == 2U) ? 0xFB80U : ((theme_id == 1U) ? 0x07FFU : 0x5FE0U);
+    uint16_t accent = (theme_id == 2U) ? 0xFFE0U : ((theme_id == 1U) ? 0xA27FU : 0x07E0U);
+    uint16_t dim    = (theme_id == 2U) ? 0x4100U : ((theme_id == 1U) ? 0x482DU : 0x1322U);
+    uint16_t core_c = (theme_id == 2U) ? 0xFB80U : ((theme_id == 1U) ? 0xBD5FU : 0x5FE0U);
+    if (warn_level >= 2U) {
+        accent = 0xF800U;
+        dim    = 0x600CU;
+        core_c = 0xF81FU;
+    } else if (warn_level == 1U) {
+        accent = 0xFFE0U;
+        dim    = 0x4100U;
+        core_c = 0xFD20U;
+    }
     /* Outer rotating reticle segments (strictly inside r=38 so they never touch cardinal ticks) */
     for (int i = 0; i < 12; i++) {
         int a0 = i * 30 + anim * 2;

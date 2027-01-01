@@ -1962,6 +1962,19 @@ static int mtb_init(const void* handle, uint8_t* model_bin, unsigned int model_s
 *  @param data_out Output features. Output float[4].
 *  @return IPWIN_RET_SUCCESS (0) or IPWIN_RET_NODATA (-1), IPWIN_RET_ERROR (-2), IPWIN_RET_STREAMEND (-3)
 */
+static float s_kepler_last_mel[20];
+static bool  s_kepler_mel_valid = false;
+
+void kepler_acoustic_get_last_log_mel(float out[20])
+{
+    if (!out) return;
+    if (s_kepler_mel_valid) {
+        memcpy(out, s_kepler_last_mel, sizeof(s_kepler_last_mel));
+    } else {
+        memset(out, 0, sizeof(s_kepler_last_mel));
+    }
+}
+
 int IMAI_dequeue(float *restrict data_out) {    
     __HOOK_REGION(true, 0);
     while(1) {
@@ -1972,6 +1985,8 @@ int IMAI_dequeue(float *restrict data_out) {
         mel_cmsis_f32(_K22, _K23, _K24, 257, 1, 20, _K27);
         clip_cmsis_f32(_K27, 20, 1E-05, 3.40282347E+38, _K28);
         log_cmsis_f32(_K28, 20, 1, _K10);
+        memcpy(s_kepler_last_mel, _K10, sizeof(s_kepler_last_mel));
+        s_kepler_mel_valid = true;
         __RETURN_ERROR_BREAK_EMPTY(fixwin_enqueue(_K12, _K10));
     }
     __RETURN_ERROR(fixwin_dequeue(_K12, _K11, 50, 1));

@@ -1,0 +1,17 @@
+Desktop C11 tests / synthetic inputs / assertions enabled
+
+T+105  SENT  I heard running water sounds 5 seconds ago. An alert awaits review. Model confidence was 75 percent.
+T+117  SENT  An alert awaits review. No new incidents since you asked. Last log, running water 17 seconds ago.
+T+201  DROP  I heard running water sounds 1 second ago. An alert awaits review. Model confidence was 75 percent.
+T+202  SENT  I heard running water sounds 2 seconds ago. An alert awaits review. Model confidence was 75 percent.
+T+207  SENT  An alert awaits review. 1 more detection of running water in the same incident.
+T+214  SENT  I heard running water sounds 1 second ago. An alert awaits review. Model confidence was 80 percent.
+T+259  SENT  An alert awaits review. No new incidents since you asked. Last log, running water 46 seconds ago.
+T+305  SENT  I heard running water sounds 1 minute ago. An alert awaits review. Model confidence was 80 percent.
+Replay checks passed.
+
+Water gate only, sustained input, first match +1700 ms
+Voice stream passed five transitions.
+Radar zone passed 10 near-only and 40 mixed frames, one report at frame 13.
+Synthetic gradient bearing 53.13 deg
+Trace checks passed.

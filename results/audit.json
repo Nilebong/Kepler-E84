@@ -1,0 +1,246 @@
+{
+  "train": {
+    "sessions": {
+      "drone": [
+        23789,
+        238.406,
+        16000,
+        "a27c586b6f4c"
+      ],
+      "safe_ambient": [
+        63961,
+        640.128,
+        16000,
+        "a82dd061a85e"
+      ],
+      "safe_ambient_normal_training": [
+        17772,
+        178.24,
+        16000,
+        "ab54c1ccdacf"
+      ],
+      "water": [
+        54697,
+        547.484,
+        16000,
+        "345c86363e54"
+      ]
+    },
+    "by_session": {
+      "drone": {
+        "drone to drone": 23789
+      },
+      "safe_ambient": {
+        "safe_ambient to safe_ambient": 63961
+      },
+      "safe_ambient_normal_training": {
+        "safe_ambient to safe_ambient": 17772
+      },
+      "water": {
+        "water to water": 54697
+      }
+    },
+    "actual_rows_predicted_columns": [
+      "drone",
+      "safe_ambient",
+      "water",
+      "unlabeled"
+    ],
+    "matrix": [
+      [
+        23789,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        81733,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        54697,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ]
+    ],
+    "windows": 160219,
+    "correct": 160219,
+    "accuracy": 100.0
+  },
+  "val": {
+    "sessions": {
+      "drone_val": [
+        5057,
+        51.087,
+        16000,
+        "3b1664887ff8"
+      ],
+      "safe_ambient_normal_val": [
+        17048,
+        170.998,
+        16000,
+        "537dfe2c22c0"
+      ],
+      "safe_ambient_val": [
+        36153,
+        362.048,
+        16000,
+        "667ee9051b27"
+      ],
+      "water_val": [
+        11680,
+        117.318,
+        16000,
+        "39321c52df4e"
+      ]
+    },
+    "by_session": {
+      "drone_val": {
+        "drone to drone": 5012,
+        "drone to safe_ambient": 45
+      },
+      "safe_ambient_normal_val": {
+        "safe_ambient to safe_ambient": 16774,
+        "safe_ambient to drone": 227,
+        "safe_ambient to water": 47
+      },
+      "safe_ambient_val": {
+        "safe_ambient to safe_ambient": 35367,
+        "safe_ambient to water": 602,
+        "safe_ambient to drone": 184
+      },
+      "water_val": {
+        "water to water": 11678,
+        "water to safe_ambient": 2
+      }
+    },
+    "actual_rows_predicted_columns": [
+      "drone",
+      "safe_ambient",
+      "water",
+      "unlabeled"
+    ],
+    "matrix": [
+      [
+        5012,
+        45,
+        0,
+        0
+      ],
+      [
+        411,
+        52141,
+        649,
+        0
+      ],
+      [
+        0,
+        2,
+        11678,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ]
+    ],
+    "windows": 69938,
+    "correct": 68831,
+    "accuracy": 98.417
+  },
+  "test": {
+    "sessions": {
+      "drone_test": [
+        5057,
+        51.087,
+        16000,
+        "2ce331cd2d6b"
+      ],
+      "safe_ambient_normal_test": [
+        13817,
+        138.688,
+        16000,
+        "f19da33bcb57"
+      ],
+      "safe_ambient_test": [
+        32390,
+        324.416,
+        16000,
+        "d89faa889b48"
+      ],
+      "water_test": [
+        11680,
+        117.318,
+        16000,
+        "c5016710dd73"
+      ]
+    },
+    "by_session": {
+      "drone_test": {
+        "drone to drone": 4948,
+        "drone to safe_ambient": 109
+      },
+      "safe_ambient_normal_test": {
+        "safe_ambient to safe_ambient": 13465,
+        "safe_ambient to drone": 351,
+        "safe_ambient to water": 1
+      },
+      "safe_ambient_test": {
+        "safe_ambient to safe_ambient": 29029,
+        "safe_ambient to drone": 234,
+        "safe_ambient to water": 3127
+      },
+      "water_test": {
+        "water to water": 11679,
+        "water to safe_ambient": 1
+      }
+    },
+    "actual_rows_predicted_columns": [
+      "drone",
+      "safe_ambient",
+      "water",
+      "unlabeled"
+    ],
+    "matrix": [
+      [
+        4948,
+        109,
+        0,
+        0
+      ],
+      [
+        585,
+        42494,
+        3128,
+        0
+      ],
+      [
+        0,
+        1,
+        11679,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ]
+    ],
+    "windows": 62944,
+    "correct": 59121,
+    "accuracy": 93.926
+  },
+  "identical_audio_samples": []
+}

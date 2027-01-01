@@ -139,8 +139,15 @@ void voice_assistant_change_state(va_run_state_t state)
 
 void voice_assistant_reset(void)
 {
-    (void)mtb_wwd_reset_state(&va_wwd_obj, MTB_WWD_NLU_CONFIG_STRUCT(PROJECT_PREFIX)[0]);
-    va_state = VA_RUN_WWD;
+    if (va_mode != VA_MODE_CMD_ONLY)
+    {
+        (void)mtb_wwd_reset_state(&va_wwd_obj, MTB_WWD_NLU_CONFIG_STRUCT(PROJECT_PREFIX)[0]);
+    }
+    if (va_mode != VA_MODE_WW_ONLY)
+    {
+        (void)mtb_nlu_reset_state(&va_nlu_obj, MTB_WWD_NLU_CONFIG_STRUCT(PROJECT_PREFIX)[0]);
+    }
+    va_state = (va_mode == VA_MODE_CMD_ONLY) ? VA_RUN_CMD : VA_RUN_WWD;
 }
 
 /*******************************************************************************
@@ -161,14 +168,16 @@ void voice_assistant_reset(void)
 va_rslt_t voice_assistant_process(int16_t *audio_frame, va_event_t *event, va_data_t *va_data)
 {
     cy_rslt_t result;
-    mtb_wwd_state_t wwd_state;
-    mtb_nlu_state_t nlu_state;
+    mtb_wwd_state_t wwd_state = CY_WWD_INIT_STATE;
+    mtb_nlu_state_t nlu_state = CY_NLU_INIT_STATE;
     mtb_nlu_variable_t variable[VA_NLU_MAX_NUM_VARIABLES] = {0};
     
     if ((event == NULL) || (audio_frame == NULL))
     {
         return VA_RSLT_INVALID_ARGUMENT;
     }
+
+    *event = VA_NO_EVENT;
 
     /* Check if the current VA state is WWD */
     if (va_state == VA_RUN_WWD)
@@ -182,6 +191,8 @@ va_rslt_t voice_assistant_process(int16_t *audio_frame, va_event_t *event, va_da
         } 
         else if (result != MTB_VA_RSLT_SUCCESS)
         {
+            g_va_last_err = 0x30000000U | (uint32_t)result;
+            voice_assistant_reset();
             return VA_RSLT_FAIL;
         }
 
@@ -213,6 +224,8 @@ va_rslt_t voice_assistant_process(int16_t *audio_frame, va_event_t *event, va_da
             return VA_RSLT_INVALID_ARGUMENT;
         }
 
+        va_data->num_var = 0;
+
         /* Run the command detection process */
         result = mtb_nlu_process(&va_nlu_obj, audio_frame, &nlu_state, &va_data->intent_index, variable, &va_data->num_var);
 
@@ -220,8 +233,40 @@ va_rslt_t voice_assistant_process(int16_t *audio_frame, va_event_t *event, va_da
         {
             return VA_RSLT_LICENSE_ERROR;
         }
+        else if (result == CY_NLU_RSLT_COMMAND_TIMEOUT)
+        {
+            *event = VA_EVENT_CMD_TIMEOUT;
+            if (va_mode != VA_MODE_CMD_ONLY)
+            {
+                voice_assistant_reset();
+            }
+            else
+            {
+                (void)mtb_nlu_reset_state(&va_nlu_obj, MTB_WWD_NLU_CONFIG_STRUCT(PROJECT_PREFIX)[0]);
+            }
+            return VA_RSLT_SUCCESS;
+        }
+        else if (result == CY_NLU_RSLT_PRE_SILENCE_TIMEOUT)
+        {
+            *event = VA_EVENT_CMD_SILENCE_TIMEOUT;
+            if ((va_mode != VA_MODE_CMD_ONLY) && (va_mode != VA_MODE_WW_MULTI_CMD))
+            {
+                voice_assistant_reset();
+            }
+            else
+            {
+                (void)mtb_nlu_reset_state(&va_nlu_obj, MTB_WWD_NLU_CONFIG_STRUCT(PROJECT_PREFIX)[0]);
+            }
+            return VA_RSLT_SUCCESS;
+        }
+        else if (result != MTB_VA_RSLT_SUCCESS)
+        {
+            g_va_last_err = 0x40000000U | (uint32_t)result;
+            voice_assistant_reset();
+            return VA_RSLT_FAIL;
+        }
 
-        /* Check if a command was detected */
+        /* Check if a command was detected (only valid when result == MTB_VA_RSLT_SUCCESS) */
         if (nlu_state == CY_NLU_DETECTED)
         {
             *event = VA_EVENT_CMD_DETECTED;
@@ -231,29 +276,16 @@ va_rslt_t voice_assistant_process(int16_t *audio_frame, va_event_t *event, va_da
                 (void)mtb_wwd_reset_state(&va_wwd_obj, MTB_WWD_NLU_CONFIG_STRUCT(PROJECT_PREFIX)[0]);
                 va_state = VA_RUN_WWD;
             }
-            
-            for (int i = 0; i < va_data->num_var; i++)
+
+            int nvar = va_data->num_var;
+            if (nvar < 0) nvar = 0;
+            if (nvar > (int)VA_NLU_MAX_NUM_VARIABLES) nvar = (int)VA_NLU_MAX_NUM_VARIABLES;
+            va_data->num_var = nvar;
+
+            for (int i = 0; i < nvar; i++)
             {
                 va_data->variable[i].value = variable[i].value;
                 va_data->variable[i].unit_idx = variable[i].unit_idx;
-            }
-        }
-        else if (result == CY_NLU_RSLT_COMMAND_TIMEOUT)
-        {
-            *event = VA_EVENT_CMD_TIMEOUT;
-            if (va_mode != VA_MODE_CMD_ONLY)
-            {
-                (void)mtb_wwd_reset_state(&va_wwd_obj, MTB_WWD_NLU_CONFIG_STRUCT(PROJECT_PREFIX)[0]);
-                va_state = VA_RUN_WWD;
-            }
-        }
-        else if (result == CY_NLU_RSLT_PRE_SILENCE_TIMEOUT)
-        {
-            *event = VA_EVENT_CMD_SILENCE_TIMEOUT;
-            if ((va_mode != VA_MODE_CMD_ONLY) && (va_mode != VA_MODE_WW_MULTI_CMD))
-            {
-                (void)mtb_wwd_reset_state(&va_wwd_obj, MTB_WWD_NLU_CONFIG_STRUCT(PROJECT_PREFIX)[0]);
-                va_state = VA_RUN_WWD;
             }
         }
         else

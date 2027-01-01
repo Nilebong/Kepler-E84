@@ -8,6 +8,8 @@
 #include "task.h"
 #include "aegis_tts_ipc.h"
 #include "hud_render.h"
+#include "kepler_intro.h"
+#include "board_io.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -250,7 +252,7 @@ static void hud_display_init(void)
     }
     s_hud_spi_in_flight = false;
 
-    /* Boost clk_scb10 from 50 MHz (div 2) to 100 MHz (div 1) -> 25.0 MHz SPI SCLK @ oversample=4 */
+    /* Boost clk_scb10 to 100 MHz (div 1) with oversample=4 -> 25.0 MHz SPI SCLK (high FPS) */
     Cy_SysClk_PeriPclkDisableDivider((en_clk_dst_t)PERI_0_GROUP_1_DIV_8_4_GRP_NUM, CY_SYSCLK_DIV_8_BIT, 4U);
     Cy_SysClk_PeriPclkSetDivider((en_clk_dst_t)PERI_0_GROUP_1_DIV_8_4_GRP_NUM, CY_SYSCLK_DIV_8_BIT, 4U, 0U);
     Cy_SysClk_PeriPclkEnableDivider((en_clk_dst_t)PERI_0_GROUP_1_DIV_8_4_GRP_NUM, CY_SYSCLK_DIV_8_BIT, 4U);
@@ -363,6 +365,10 @@ static bool hud_read_touch(hud_state_t *st, uint16_t *px, uint16_t *py)
     Cy_GPIO_Pin_FastInit(GPIO_PRT16, 0U, CY_GPIO_DM_STRONG_IN_OFF, 0U, P16_0_SCB10_SPI_CLK);
     Cy_GPIO_Pin_FastInit(GPIO_PRT16, 1U, CY_GPIO_DM_STRONG_IN_OFF, 0U, P16_1_SCB10_SPI_MOSI);
     Cy_GPIO_Pin_FastInit(GPIO_PRT16, 2U, CY_GPIO_DM_HIGHZ,         1U, P16_2_SCB10_SPI_MISO);
+    Cy_GPIO_SetSlewRate(GPIO_PRT16, 0U, CY_GPIO_SLEW_FAST);
+    Cy_GPIO_SetDriveSel(GPIO_PRT16, 0U, CY_GPIO_DRIVE_1_8);
+    Cy_GPIO_SetSlewRate(GPIO_PRT16, 1U, CY_GPIO_SLEW_FAST);
+    Cy_GPIO_SetDriveSel(GPIO_PRT16, 1U, CY_GPIO_DRIVE_1_8);
 
     if (st->last_z1 < 60U || st->last_z1 > 3980U ||
         st->last_rx < 80U || st->last_rx > 4000U ||
@@ -387,7 +393,8 @@ static void hud_boot_begin(void)
     const hud_theme_t *t = hud_get_theme(0U);
     hud_fb_fill(hud_work_fb, 0, 0, (int)HUD_W, (int)HUD_H, t->panel);
     hud_fb_chamfer(hud_work_fb, 6, 6, 308, 228, 8, t->primary, t->panel);
-    hud_fb_text(hud_work_fb, 22, 16, "KEPLER-E84 // BIOS BOOT LOG", 1, t->accent);
+    hud_fb_text(hud_work_fb, 18, 16, "KEPLER // SYSTEM CHECK", 1, t->accent);
+    hud_fb_text(hud_work_fb, 234, 16, "EDGE CITY", 1, t->text_hi);
     hud_fb_line(hud_work_fb, 14, 28, 306, 28, t->dim);
     hud_fb_chamfer(hud_work_fb, 18, 200, 284, 20, 4, t->primary, t->panel);
     hud_blit_rect_blocking(hud_work_fb, 0U, 0U, HUD_W, HUD_H);
@@ -397,17 +404,20 @@ static void hud_boot_log_line(int row, const char *msg, int pct, bool ok)
 {
     hud_spi_sync();
     const hud_theme_t *t = hud_get_theme(0U);
+    board_io_boot_light((uint8_t)(75 + pct / 4));
     int y = 36 + row * 18;
     if (y < 192) {
         hud_fb_fill(hud_work_fb, 14, y - 2, 290, 14, t->panel);
         hud_fb_text(hud_work_fb, 18, y, msg, 1, ok ? t->primary : t->warn);
         hud_blit_rect_blocking(hud_work_fb, 14U, (uint16_t)(y - 2), 290U, 14U);
     }
-    int pw = (276 * pct) / 100;
-    if (pw > 0) {
-        hud_fb_fill(hud_work_fb, 22, 204, pw, 12, t->accent);
-        hud_blit_rect_blocking(hud_work_fb, 22U, 204U, (uint16_t)pw, 12U);
-    }
+    char percent[8];
+    snprintf(percent, sizeof(percent), "%d%%", pct);
+    hud_fb_fill(hud_work_fb,18,180,284,12,t->panel);
+    hud_fb_text(hud_work_fb,20,182,pct==100 ? "CHECK COMPLETE" : "INITIALIZING",1,t->text_hi);
+    hud_fb_text(hud_work_fb,274,182,percent,1,t->accent);
+    hud_fb_seg_bar(hud_work_fb,22,204,276,12,pct,t->accent,t->dim);
+    hud_blit_rect_blocking(hud_work_fb,18U,180U,284U,38U);
 }
 
 static void hud_draw_chrome(const hud_state_t *st)

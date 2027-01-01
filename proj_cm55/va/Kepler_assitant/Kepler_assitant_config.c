@@ -94,7 +94,7 @@ static mtb_nlu_setup_array_t nlu_setup_array =
     .variable_phrase_sizes = Kepler_assitant_variable_phrase_sizes,
     .unit_phrase_map_array = Kepler_assitant_unit_phrase_map_array,
     .unit_phrase_map_array_sizes = Kepler_assitant_unit_phrase_map_array_sizes,
-    .NUM_UNIT_PHRASES = sizeof(Kepler_assitant_unit_phrase_list),
+    .NUM_UNIT_PHRASES = KEPLER_ASSITANT_NUM_UNIT_PHRASES,
 };
 
 // WW config

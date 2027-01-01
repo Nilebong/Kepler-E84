@@ -40,7 +40,7 @@ HUD_FB_BYTES = HUD_W * HUD_H * 2  # 153,600 bytes
 ORB_W = 88
 ORB_H = 84
 ORB_FB_BYTES = ORB_W * ORB_H * 2  # 14,784 bytes
-ORB_FB_ADDR_DEFAULT = 0x2631C120
+ORB_FB_ADDR_DEFAULT = 0x2631C140
 TILE_FB_ADDR_DEFAULT = 0x26480000
 
 CY_TOOLS_PATHS = "C:/Users/Dipesh/ModusToolbox/tools_3.9"
@@ -653,7 +653,7 @@ def resolve_fb_addresses(repo_root: Path = REPO_ROOT) -> dict[str, tuple[int, in
     if "work_fb" not in resolved and "tile_fb" not in resolved:
         resolved["tile_fb"] = (TILE_FB_ADDR_DEFAULT, HUD_FB_BYTES)
 
-    # Resolve orb_fb from aegis_tts_ipc.h base if possible, else known 0x2631C120
+    # Resolve orb_fb from aegis_tts_ipc.h base + offsetof(orb_fb) if possible, else 0x2631C140
     ipc_h = repo_root / "proj_cm33_ns" / "aegis_tts_ipc.h"
     orb_addr = ORB_FB_ADDR_DEFAULT
     if ipc_h.exists():
@@ -661,8 +661,11 @@ def resolve_fb_addresses(repo_root: Path = REPO_ROOT) -> dict[str, tuple[int, in
         m = re.search(r"#\s*define\s+AEGIS_TTS_IPC_ADDR\s+\(?0x([0-9a-fA-F]+)", txt)
         if m:
             base = int(m.group(1), 16)
-            if base == 0x262FC000:
-                orb_addr = 0x2631C120
+            m_off = re.search(r"offsetof\s*\(\s*aegis_tts_ipc_t\s*,\s*orb_fb\s*\)\s*==\s*0x([0-9a-fA-F]+)", txt)
+            if m_off:
+                orb_addr = base + int(m_off.group(1), 16)
+            elif base == 0x262FC000:
+                orb_addr = 0x2631C140
     resolved["orb_fb"] = (orb_addr, ORB_FB_BYTES)
     return resolved
 
@@ -754,11 +757,14 @@ RE_TELEM = re.compile(
     r"P=(?P<press_hpa>\d+\.\d+)hPa\s+"
     r"ACC=(?P<accel_g>\d+\.\d+)g\s+"
     r"MAG=(?P<mag_tot>\d+\.\d+)uT\s+"
-    r"RDR_MOV=(?P<radar_mov>\d+\.\d+)\s+"
+    r"(?:RDR_SNR=(?P<radar_snr_db>[-+]?\d+\.\d+)DB\s+RDR_SPD=(?P<radar_speed_mps>[-+]?\d+\.\d+)M/S|"
+    r"RDR_MOV=(?P<radar_mov>[-+]?\d+\.\d+))\s+"
     r"M33=(?P<m33_pct>\d+)%\s+"
-    r"M55=(?P<m55_pct>\d+)%\s+"
-    r"BLE=(?P<ble_status>.+?)\((?P<ble_cnt>\d+)\)\s+"
-    r"(?P<ble_rssi>-?\d+)dBm\((?P<ble_dist>\d+\.\d+)m\)"
+    r"M55=(?P<m55_pct>\d+)%"
+    r"(?:\s+(?P<extra_mid>.*?))?"
+    r"\s+BLE=(?P<ble_status>[^(\r\n]+?)\((?P<ble_cnt>\d+)\)"
+    r"(?:\s+(?P<ble_rssi>-?\d+)dBm\((?P<ble_dist>\d+\.\d+)m\))?"
+    r"(?P<extra_tail>.*)$"
 )
 RE_ESPEAK = re.compile(
     r"CM55 ESPEAK READY:\s+sr=(?P<sr>\d+)\s+voice=(?P<voice>-?\d+)\s+"
@@ -890,21 +896,42 @@ def parse_telemetry_log(lines: Iterable[str]) -> dict[str, Any]:
             faults.append(line)
         mt = RE_TELEM.search(line)
         if mt:
-            telem_samples.append(
-                {
-                    "temp_c": float(mt.group("temp_c")),
-                    "press_hpa": float(mt.group("press_hpa")),
-                    "accel_g": float(mt.group("accel_g")),
-                    "mag_tot": float(mt.group("mag_tot")),
-                    "radar_mov": float(mt.group("radar_mov")),
-                    "m33_pct": int(mt.group("m33_pct")),
-                    "m55_pct": int(mt.group("m55_pct")),
-                    "ble_status": mt.group("ble_status"),
-                    "ble_cnt": int(mt.group("ble_cnt")),
-                    "ble_rssi": int(mt.group("ble_rssi")),
-                    "ble_dist": float(mt.group("ble_dist")),
-                }
-            )
+            extras = " ".join(
+                p for p in (mt.group("extra_mid"), mt.group("extra_tail")) if p
+            ).strip()
+            sample: dict[str, Any] = {
+                "temp_c": float(mt.group("temp_c")),
+                "press_hpa": float(mt.group("press_hpa")),
+                "accel_g": float(mt.group("accel_g")),
+                "mag_tot": float(mt.group("mag_tot")),
+                "radar_mov": float(mt.group("radar_mov")) if mt.group("radar_mov") is not None else None,
+                "radar_snr_db": float(mt.group("radar_snr_db")) if mt.group("radar_snr_db") is not None else None,
+                "radar_speed_mps": float(mt.group("radar_speed_mps")) if mt.group("radar_speed_mps") is not None else None,
+                "m33_pct": int(mt.group("m33_pct")),
+                "m55_pct": int(mt.group("m55_pct")),
+                "ble_status": mt.group("ble_status"),
+                "ble_cnt": int(mt.group("ble_cnt")),
+                "ble_rssi": int(mt.group("ble_rssi")) if mt.group("ble_rssi") is not None else None,
+                "ble_dist": float(mt.group("ble_dist")) if mt.group("ble_dist") is not None else None,
+            }
+            if extras:
+                m_aud = re.search(r"\bAI_AUD=(?P<cls>[A-Za-z0-9_]+):(?P<conf>\d+)%", extras)
+                if m_aud:
+                    sample["ai_aud_class"] = m_aud.group("cls")
+                    sample["ai_aud_conf_pct"] = int(m_aud.group("conf"))
+                m_warn = re.search(r"\bWARN=(?P<w>[A-Za-z0-9_]+)\b", extras)
+                if m_warn:
+                    sample["warn_level"] = m_warn.group("w")
+                m_risk = re.search(r"\b(?:RISK|CONT)=(?P<r>\d+)%?", extras)
+                if m_risk:
+                    sample["risk_pct"] = int(m_risk.group("r"))
+                m_fl = re.search(r"\bFL=(?P<fl>[A-Za-z0-9_]+)\b", extras)
+                if m_fl:
+                    sample["fl_mode"] = m_fl.group("fl")
+                m_srv = re.search(r"\bSRV=(?P<srv>-?\d+)D?\b", extras)
+                if m_srv:
+                    sample["servo_deg"] = int(m_srv.group("srv"))
+            telem_samples.append(sample)
         me = RE_ESPEAK.search(line)
         if me:
             espeak_events.append(
