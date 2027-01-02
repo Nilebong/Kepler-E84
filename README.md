@@ -2,9 +2,9 @@
 
 # KEPLER E84 — It remembers what you missed.
 
-[![Main demonstration video poster — click to jump to demonstration videos](assets/Demonstrations/01-demo.jpg)](#additional-demonstration-videos)
+[![Main demonstration video poster — click to watch on YouTube](assets/Demonstrations/01-demo.jpg)](https://www.youtube.com/watch?v=aUX7d3fPZBg)
 
-> **Main Demonstration Video:** Click the poster above to jump to the demonstration videos section (hosted video URLs will be linked here once published). No full `.mp4` video files are stored in this repository.
+> **Watch the Main Demo:** Click the poster above to watch [KEPLER-E84 Main Demo on YouTube](https://www.youtube.com/watch?v=aUX7d3fPZBg), or read the full story on [Hackster.io](https://www.hackster.io/dipeshkumarpatel/kepler-d88ecb). No full `.mp4` video files are stored in this repository.
 
 ---
 
@@ -145,17 +145,17 @@ Full engineering disclosure: [`docs/Limitations.md`](docs/Limitations.md).
 
 ## Additional Demonstration Videos
 
-Full `.mp4` videos are intentionally excluded from GitHub. Replace the pending URL placeholders below with hosted YouTube/Hackster links after upload.
+Full `.mp4` videos are excluded from GitHub to keep the repository lightweight. All six published walkthroughs are embedded on [Hackster.io](https://www.hackster.io/dipeshkumarpatel/kepler-d88ecb) and linked below:
 
-| # | Video | Duration | Preview Poster | Hosted Link |
+| # | Video | Duration | Preview Poster | Watch on YouTube |
 |---:|---|---:|---|---|
-| 1 | Main Sci-Fi Demo (`kepler_scifi_demo.mp4`) | `5:08` | [`01-demo.jpg`](assets/Demonstrations/01-demo.jpg) | *Hosted link pending upload* |
-| 2 | Technical Deep-Dive Explainer | `3:37` | [`02-deep-dive.jpg`](assets/Demonstrations/02-deep-dive.jpg) | *Hosted link pending upload* |
-| 3 | Full Voice Assistant Demo (All Commands) | `6:39` | [`03-voice.jpg`](assets/Demonstrations/03-voice.jpg) | *Hosted link pending upload* |
-| 4 | Full UI Dashboard Demo | `2:55` | [`04-dashboard.jpg`](assets/Demonstrations/04-dashboard.jpg) | *Hosted link pending upload* |
-| 5 | DEEPCRAFT™ Studio Training Walkthrough | `13:47` | [`05-studio.jpg`](assets/Demonstrations/05-studio.jpg) | *Hosted link pending upload* |
-| 6 | Bonus System Trace | `0:40` | [`06-trace.jpg`](assets/Demonstrations/06-trace.jpg) | *Hosted link pending upload* |
-| 7 | ModusToolbox™ Library Manager 2.80 | `1:27` | [`07-libraries.jpg`](assets/Demonstrations/07-libraries.jpg) | *Hosted link pending upload* |
+| 1 | Main Sci-Fi Demo (`Whole story in short`) | `5:08` | [`01-demo.jpg`](assets/Demonstrations/01-demo.jpg) | [Watch (`aUX7d3fPZBg`)](https://www.youtube.com/watch?v=aUX7d3fPZBg) |
+| 2 | Technical Deep-Dive Explainer | `3:37` | [`02-deep-dive.jpg`](assets/Demonstrations/02-deep-dive.jpg) | [Watch (`vUY9AlbzHCw`)](https://www.youtube.com/watch?v=vUY9AlbzHCw) |
+| 3 | Full Voice Assistant Demo (All Commands) | `6:39` | [`03-voice.jpg`](assets/Demonstrations/03-voice.jpg) | [Watch (`bnMygrhHpqA`)](https://www.youtube.com/watch?v=bnMygrhHpqA) |
+| 4 | Full UI Dashboard Demo | `2:55` | [`04-dashboard.jpg`](assets/Demonstrations/04-dashboard.jpg) | [Watch (`9MBJdVlBY8A`)](https://www.youtube.com/watch?v=9MBJdVlBY8A) |
+| 5 | DEEPCRAFT™ Studio Training Walkthrough *(no audio)* | `13:47` | [`05-studio.jpg`](assets/Demonstrations/05-studio.jpg) | [Watch (`2r-L1M2Sc7g`)](https://www.youtube.com/watch?v=2r-L1M2Sc7g) |
+| 6 | Bonus System Trace | `0:40` | [`06-trace.jpg`](assets/Demonstrations/06-trace.jpg) | [Watch (`PIT4H5ivl9Q`)](https://www.youtube.com/watch?v=PIT4H5ivl9Q) |
+| 7 | ModusToolbox™ Library Manager 2.80 | `1:27` | [`07-libraries.jpg`](assets/Demonstrations/07-libraries.jpg) | *Poster preview only (not uploaded to YouTube)* |
 
 ---
 
@@ -165,11 +165,11 @@ Full `.mp4` videos are intentionally excluded from GitHub. Replace the pending U
 - **Infineon EULA** is preserved verbatim in [`LICENSE`](LICENSE). Makefiles carry their original `Apache-2.0` SPDX headers.
 - **Speech synthesis by [eSpeak NG](https://github.com/espeak-ng/espeak-ng)**, based on eSpeak by Jonathan Duddington, carried forward by Reece H. Dunn and contributors (**GPL-3.0-or-later**). Full texts and file hashes: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), [`licenses/GPL-3.0.txt`](licenses/GPL-3.0.txt), [`licenses/Unicode-notice.txt`](licenses/Unicode-notice.txt), [`licenses/speech-files.csv`](licenses/speech-files.csv).
 - **Generated DEEPCRAFT™ / Imagimob files** (`proj_cm55/acoustic_ml/model.*`, `proj_cm55/va/Kepler_assitant/*`, `proj_cm55/va/voice_assistant.*`) retain their original copyright headers; verify redistribution permissions against applicable EULAs and the [Infineon Boss Battle contest rules](https://www.hackster.io/contests/infineon-boss-battle/rules) before any binary release.
-- **Inspiration & references:** [Infineon Survival Sensor Box](https://www.hackster.io/Infineon_Team/survival-sensor-box-taking-on-the-psoc-edge-ai-boss-battle-9e7664), [KIT_PSE84_AI IMU Project](https://www.hackster.io/Infineon_Team/psoc-edge-e84-ai-kit-imu-513cb5), [KIT_PSE84_AI Microphone Example](https://www.hackster.io/Infineon_Team/psoc-edge-ai-kit-microphone-2f4b32), and Clark Jarvis's DEEPCRAFT™ Voice Assistant tutorial.
+- **Inspiration & references:** [Infineon Survival Sensor Box](https://www.hackster.io/Infineon_Team/survival-sensor-box-taking-on-the-psoc-edge-ai-boss-battle-9e7664), [KIT_PSE84_AI IMU Project](https://www.hackster.io/Infineon_Team/psoc-edge-e84-ai-kit-imu-513cb5), [KIT_PSE84_AI Microphone Example](https://www.hackster.io/Infineon_Team/psoc-edge-ai-kit-microphone-2f4b32), and [Clark Jarvis's DEEPCRAFT™ Voice Assistant tutorial](https://www.youtube.com/watch?v=uOnClFzzKcc).
 
 ---
 
 ## Author — Dipesh Patel
 
 Built for the **Infineon PSOC™ Edge AI Boss Battle** on Hackster.io.  
-Repository: [`Nilebong/Kepler-E84`](https://github.com/Nilebong/Kepler-E84)
+Project page: [Kepler on Hackster.io](https://www.hackster.io/dipeshkumarpatel/kepler-d88ecb) · Repository: [`Nilebong/Kepler-E84`](https://github.com/Nilebong/Kepler-E84)
